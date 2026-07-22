@@ -5,4 +5,3 @@ proq.sql
 .env
 market_cap_downloader.py
 *wall_analysis_output*
-market_cap_output.xlsx
