@@ -1,7 +1,8 @@
-venv/
+.venv/
 __pycache__/
 optioncharts_downloads/
 proq.sql
 .env
 market_cap_downloader.py
 *wall_analysis_output*
+CONTEXT.md
