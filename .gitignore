@@ -1,6 +1,7 @@
 .venv/
 __pycache__/
 optioncharts_downloads/
+optioncharts_etf_downloads/
 proq.sql
 .env
 market_cap_downloader.py
