@@ -1,9 +1,16 @@
 .venv/
 __pycache__/
+.ipynb_checkpoints/
 optioncharts_downloads/
 optioncharts_etf_downloads/
-proq.sql
+proc.sql
+proq2.sql
 .env
 market_cap_downloader.py
 *wall_analysis_output*
+macro_aggregated.csv
+macro_composite.csv
+rapport.md
+*wall_history*
+~$*
 CONTEXT.md

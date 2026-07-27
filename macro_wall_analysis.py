@@ -1111,186 +1111,6 @@ def aggregate_verdict(flow_sided):
 
     return agg.sort_values(["ticker", "duration_bucket"]).reset_index(drop=True)
 
-    """
-    Derive relative conviction breakpoints from this run's own data
-    rather than hardcoded stock-scale numbers.
-
-    Strategy:
-    - For flow count: use 25th / 60th / 80th percentile of n_flux_qualifie
-      across all (ticker, bucket) rows that have at least 1 qualifying flow.
-    - For dollar volume: use 25th / 60th / 80th percentile of flow_total_qualifie.
-
-    If fewer than 2 rows have data (e.g. first run with thin data), fall back
-    to stock-scale defaults (20/10/5 and $20M/$5M/$1M) with a logged warning.
-
-    Returns (n_hi, n_mid, n_lo, vol_hi, vol_mid, vol_lo).
-
-    NOTE: These are placeholder thresholds pending calibration against live
-    SPY/QQQ flow history.  A dedicated calibration pass should replace the
-    percentile approach with empirically-derived fixed breakpoints once
-    several months of SPY/QQQ data are available.
-    """
-    active = agg[agg["n_flux_qualifie"] > 0]
-    if len(active) < 2:
-        print("[warn] Too few rows with qualifying flow -- using stock-scale "
-              "conviction thresholds as fallback.")
-        return 20, 10, 5, 20_000_000, 5_000_000, 1_000_000
-
-    n_vals   = active["n_flux_qualifie"]
-    vol_vals = active["flow_total_qualifie"]
-
-    n_hi   = float(n_vals.quantile(0.80))
-    n_mid  = float(n_vals.quantile(0.60))
-    n_lo   = float(n_vals.quantile(0.25))
-
-    vol_hi  = float(vol_vals.quantile(0.80))
-    vol_mid = float(vol_vals.quantile(0.60))
-    vol_lo  = float(vol_vals.quantile(0.25))
-
-    print(f"[conviction] Dynamic thresholds: "
-          f"n [{n_lo:.0f}/{n_mid:.0f}/{n_hi:.0f}]  "
-          f"vol [${vol_lo/1e6:.1f}M/${vol_mid/1e6:.1f}M/${vol_hi/1e6:.1f}M]")
-    return n_hi, n_mid, n_lo, vol_hi, vol_mid, vol_lo
-
-
-def aggregate_verdict(flow_sided):
-    """
-    Aggregate weighted flow metrics per (ticker, duration_bucket) and
-    compute ratio_ad, verdict, conviction, coherence.
-
-    Groups with AUCUN wall are excluded from aggregation (they have no
-    meaningful wall to attack or defend), but are then added back as
-    empty rows so ALL 6 ticker x bucket combinations appear in the output.
-
-    Empty groups (zero flow in a bucket) degrade gracefully -- no idxmax
-    on an empty Series.
-    """
-    # Only rows with a real wall participate in the ATTAQUE/DEFENSE scoring
-    f = flow_sided[flow_sided["wall_type"] != "AUCUN"].copy()
-
-    group_keys = ["ticker", "duration_bucket"]
-
-    if len(f) == 0:
-        print("[warn] aggregate_verdict: no rows with a wall assignment -- "
-              "returning empty verdict.")
-        agg = pd.DataFrame(columns=group_keys)
-    else:
-        agg = f.groupby(group_keys, as_index=False).agg(
-            ticker_name=(     "ticker_name",     "first"),
-            spot=(            "underlying_price", "first"),
-            wall_type=(       "wall_type",        "first"),
-            wall_option_type=("wall_option_type", "first"),
-            wall_strike=(     "wall_strike",      "first"),
-            wall_oi=(         "wall_oi",          "first"),
-            wall_dte=(        "wall_dte",         "first"),
-            norm_dist_wall=(  "norm_dist_wall",   "first"),
-            wall_score=(      "wall_score",       "first"),
-            near_wall=(       "near_wall",        "first"),
-            expected_move_1d=("expected_move_1d", "first"),
-            iv_rank=(         "iv_rank",          "first"),
-            n_flux_rayon=(    "dans_rayon",       "sum"),
-            n_attaque=(       "camp", lambda s: (s == "ATTAQUE").sum()),
-            n_defense=(       "camp", lambda s: (s == "DEFENSE").sum()),
-            n_indetermine=(   "camp", lambda s: (s == "INDETERMINE").sum()),
-            flow_attaque=(    "val_attaque",      "sum"),
-            flow_defense=(    "val_defense",      "sum"),
-            size_attaque=(    "ctr_attaque",      "sum"),
-            size_defense=(    "ctr_defense",      "sum"),
-            n_au_mur=(        "at_wall_num",      "sum"),
-            flow_au_mur=(     "flow_au_mur_val",  "sum"),
-        )
-
-    # Ratios
-    agg["ratio_ad"] = np.where(
-        agg["flow_defense"] > 0,
-        agg["flow_attaque"] / agg["flow_defense"],
-        np.where(agg["flow_attaque"] > 0, 99.0, np.nan),
-    )
-    agg["ratio_ad_size"] = np.where(
-        agg["size_defense"] > 0,
-        agg["size_attaque"] / agg["size_defense"],
-        np.where(agg["size_attaque"] > 0, 99.0, np.nan),
-    )
-    agg["flow_total_qualifie"] = agg["flow_attaque"] + agg["flow_defense"]
-    agg["part_attaque"] = np.where(
-        agg["flow_total_qualifie"] > 0,
-        agg["flow_attaque"] / agg["flow_total_qualifie"] * 100,
-        np.nan,
-    )
-    agg["n_flux_qualifie"] = agg["n_attaque"] + agg["n_defense"]
-
-    # --- Verdict ---
-    cond_v = [
-        agg["n_flux_qualifie"] < MIN_FLUX_VERDICT,
-        agg["ratio_ad"] >= 2.0,
-        agg["ratio_ad"] >= 1.2,
-        agg["ratio_ad"] >= 0.8,
-        agg["ratio_ad"] >= 0.5,
-        agg["ratio_ad"].notna(),
-    ]
-    choices_cw = [
-        "Donnees insuffisantes", "Resistance menacee", "Resistance fragile",
-        "Equilibre", "Resistance tenue", "Resistance solide",
-    ]
-    choices_pw = [
-        "Donnees insuffisantes", "Support menace", "Support fragile",
-        "Equilibre", "Support tenu", "Support solide",
-    ]
-    agg["verdict"] = np.where(
-        agg["wall_type"] == "CALL_WALL",
-        np.select(cond_v, choices_cw, default="Aucun flux qualifie"),
-        np.select(cond_v, choices_pw, default="Aucun flux qualifie"),
-    )
-
-    # --- Conviction: relative thresholds derived from this run's data ---
-    n_hi, n_mid, n_lo, vol_hi, vol_mid, vol_lo = _compute_conviction_thresholds(agg)
-
-    agg["score_conviction"] = 0
-    # Count component (40/30/20/10)
-    agg.loc[agg["n_flux_qualifie"] >= n_hi,                                      "score_conviction"] += 40
-    agg.loc[(agg["n_flux_qualifie"] >= n_mid) & (agg["n_flux_qualifie"] < n_hi), "score_conviction"] += 30
-    agg.loc[(agg["n_flux_qualifie"] >= n_lo)  & (agg["n_flux_qualifie"] < n_mid),"score_conviction"] += 20
-    agg.loc[agg["n_flux_qualifie"] < n_lo,                                       "score_conviction"] += 10
-    # Volume component (30/20/10/0)
-    agg.loc[agg["flow_total_qualifie"] >= vol_hi,                                           "score_conviction"] += 30
-    agg.loc[(agg["flow_total_qualifie"] >= vol_mid) & (agg["flow_total_qualifie"] < vol_hi), "score_conviction"] += 20
-    agg.loc[(agg["flow_total_qualifie"] >= vol_lo)  & (agg["flow_total_qualifie"] < vol_mid),"score_conviction"] += 10
-    # Proximity bonuses
-    agg.loc[agg["near_wall"].fillna(False), "score_conviction"] += CONV_NEAR_WALL
-    agg.loc[agg["n_au_mur"] > 0,           "score_conviction"] += CONV_AT_WALL
-
-    agg["conviction"] = np.select(
-        [agg["score_conviction"] >= CONV_FORTE_MIN, agg["score_conviction"] >= CONV_MOYENNE_MIN],
-        ["FORTE", "MOYENNE"],
-        default="FAIBLE",
-    )
-
-    cond_coh = [
-        agg["ratio_ad"].isna() | agg["ratio_ad_size"].isna(),
-        ((agg["ratio_ad"] >= 1) & (agg["ratio_ad_size"] >= 1))
-        | ((agg["ratio_ad"] < 1) & (agg["ratio_ad_size"] < 1)),
-    ]
-    agg["coherence"] = np.select(cond_coh, ["ND", "CONFIRME"], default="DIVERGENT")
-
-    # --- Ensure ALL 6 ticker x bucket combinations appear ---
-    # A missing or empty bucket is itself informative for the macro dashboard.
-    all_combos = pd.MultiIndex.from_product(
-        [UNIVERSE, ["short", "mid", "long"]],
-        names=["ticker", "duration_bucket"],
-    ).to_frame(index=False)
-
-    agg = all_combos.merge(agg, on=["ticker", "duration_bucket"], how="left")
-
-    # Fill verdict / wall_type for rows that had no data at all
-    agg["verdict"]   = agg["verdict"].fillna("Donnees insuffisantes")
-    agg["wall_type"] = agg["wall_type"].fillna("AUCUN")
-    # Fill conviction / coherence
-    agg["conviction"] = agg["conviction"].fillna("FAIBLE")
-    agg["coherence"]  = agg["coherence"].fillna("ND")
-
-    return agg.sort_values(
-        ["ticker", "duration_bucket"], ascending=[True, True]
-    ).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1413,100 +1233,6 @@ def build_macro_composite(agg_df):
     return pd.DataFrame(rows)
 
 
-    """
-    Produce a plain-language macro read from the (up to) 6 ticker x bucket rows.
-
-    Sign convention (explicit):
-        CALL_WALL under attack  -> bullish pressure (market wants to push above
-                                   the call-wall resistance)
-        PUT_WALL  under attack  -> bearish pressure (market wants to break below
-                                   the put-wall support)
-        CALL_WALL being defended -> bearish (sellers defending resistance)
-        PUT_WALL  being defended -> bullish (buyers defending support)
-
-    Output:
-        summary   : one-row DataFrame with breadth / composite / divergence flags
-        detail    : one row per (ticker, bucket) with per-row direction signal
-    """
-    wv = wall_verdict.copy()
-
-    # Verdicts that indicate wall is under attack vs. defended
-    attack_verdicts_call  = {"Resistance menacee", "Resistance fragile"}
-    attack_verdicts_put   = {"Support menace", "Support fragile"}
-    defense_verdicts_call = {"Resistance tenue", "Resistance solide"}
-    defense_verdicts_put  = {"Support tenu", "Support solide"}
-
-    def classify_direction(row):
-        wt = str(row.get("wall_type", "AUCUN"))
-        v  = str(row.get("verdict", ""))
-        if wt == "CALL_WALL":
-            if v in attack_verdicts_call:  return "bullish"
-            if v in defense_verdicts_call: return "bearish"
-        elif wt == "PUT_WALL":
-            if v in attack_verdicts_put:   return "bearish"
-            if v in defense_verdicts_put:  return "bullish"
-        return "neutral"
-
-    wv["direction"]      = wv.apply(classify_direction, axis=1)
-    wv["bullish_signal"] = wv["direction"] == "bullish"
-    wv["bearish_signal"] = wv["direction"] == "bearish"
-    wv["neutral_signal"] = wv["direction"] == "neutral"
-
-    breadth_bullish = int(wv["bullish_signal"].sum())
-    breadth_bearish = int(wv["bearish_signal"].sum())
-
-    # Cross-ticker divergence per bucket
-    cross_div = {}
-    for bucket in ["short", "mid", "long"]:
-        br = wv[wv["duration_bucket"] == bucket].set_index("ticker")
-        spy_dir = br.loc["SPY", "direction"] if "SPY" in br.index else "neutral"
-        qqq_dir = br.loc["QQQ", "direction"] if "QQQ" in br.index else "neutral"
-        # Divergence only when BOTH are non-neutral and disagree
-        cross_div[bucket] = (spy_dir != qqq_dir) and ("neutral" not in {spy_dir, qqq_dir})
-
-    # Term-structure divergence: short vs long within same ticker
-    term_div = {}
-    for tkr in UNIVERSE:
-        tr = wv[wv["ticker"] == tkr].set_index("duration_bucket")
-        short_dir = tr.loc["short", "direction"] if "short" in tr.index else "neutral"
-        long_dir  = tr.loc["long",  "direction"] if "long"  in tr.index else "neutral"
-        term_div[tkr] = (short_dir != long_dir) and ("neutral" not in {short_dir, long_dir})
-
-    composite_score = breadth_bullish - breadth_bearish
-
-    if composite_score >= 4:
-        composite_label = "Strongly Bullish"
-    elif composite_score >= 2:
-        composite_label = "Bullish"
-    elif composite_score <= -4:
-        composite_label = "Strongly Bearish"
-    elif composite_score <= -2:
-        composite_label = "Bearish"
-    else:
-        composite_label = "Neutral"
-
-    summary = pd.DataFrame([{
-        "breadth_bullish_count":        breadth_bullish,
-        "breadth_bearish_count":        breadth_bearish,
-        "breadth_neutral_count":        int(wv["neutral_signal"].sum()),
-        "cross_ticker_divergence_short": cross_div["short"],
-        "cross_ticker_divergence_mid":   cross_div["mid"],
-        "cross_ticker_divergence_long":  cross_div["long"],
-        "term_structure_divergence_SPY": term_div["SPY"],
-        "term_structure_divergence_QQQ": term_div["QQQ"],
-        "composite_score":               composite_score,
-        "composite_label":               composite_label,
-    }])
-
-    detail_cols = [
-        "ticker", "duration_bucket", "wall_type", "verdict",
-        "direction", "bullish_signal", "bearish_signal", "neutral_signal",
-        "ratio_ad", "part_attaque", "conviction",
-    ]
-    detail = wv.reindex(columns=detail_cols)
-
-    return summary, detail
-
 
 # ---------------------------------------------------------------------------
 # Excel output helpers
@@ -1622,7 +1348,23 @@ def main():
     flow_sided      = derive_trade_side_and_camp(flow_indicators)
     wall_verdict    = aggregate_verdict(flow_sided)
     flow_scored     = build_flow_scored(flow_sided, wall_verdict)
-    macro_summary, macro_detail = build_macro_composite(wall_verdict)
+    macro_composite_kv = build_macro_composite(wall_verdict)
+
+    # --- macro_aggregated.csv (6 rows, compact for API prompt) ---
+    AGG_CSV  = "macro_aggregated.csv"
+    COMP_CSV = "macro_composite.csv"
+    CSV_OPTS = dict(sep=";", decimal=",", encoding="utf-8-sig", index=False)
+
+    macro_agg_out = select_cols(wall_verdict, MACRO_AGG_COLS)
+    # Round floats before export to keep file < 4 KB
+    for col in macro_agg_out.select_dtypes("float").columns:
+        macro_agg_out[col] = macro_agg_out[col].round(2)
+    macro_agg_out.to_csv(AGG_CSV, **CSV_OPTS)
+    print(f"[ok] Wrote {AGG_CSV}  ({os.path.getsize(AGG_CSV):,} bytes)")
+
+    # --- macro_composite.csv (8-row key/value) ---
+    macro_composite_kv.to_csv(COMP_CSV, **CSV_OPTS)
+    print(f"[ok] Wrote {COMP_CSV}")
 
     # --- Verdict sheet (all 6 rows; numeric columns stay numeric) ---
     verdict_cols = [
@@ -1669,12 +1411,6 @@ def main():
     ]
     flow_scored_out = select_cols(flow_scored, flow_scored_cols)
 
-    # --- Macro summary sheet: one-row composite + detail breakdown ---
-    macro_out = pd.concat(
-        [macro_summary, pd.DataFrame([{}]), macro_detail],
-        ignore_index=True,
-    )
-
     # --- Write Excel ---
     output_path = OUTPUT_XLSX
     if os.path.exists(output_path):
@@ -1685,9 +1421,10 @@ def main():
             print(f"[warning] {OUTPUT_XLSX} is locked. Writing to {output_path} instead.")
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-        wall_verdict_out.to_excel(writer, sheet_name="Wall_Verdict",  index=False)
-        flow_scored_out.to_excel(  writer, sheet_name="Flow_Scored",   index=False)
-        macro_out.to_excel(        writer, sheet_name="Macro_Summary", index=False)
+        wall_verdict_out.to_excel(writer, sheet_name="Wall_Verdict",    index=False)
+        flow_scored_out.to_excel(  writer, sheet_name="Flow_Scored",     index=False)
+        macro_agg_out.to_excel(    writer, sheet_name="Macro_Aggregated",index=False)
+        macro_composite_kv.to_excel(writer, sheet_name="Macro_Composite",index=False)
 
     apply_formatting(output_path)
     print(f"[ok] Wrote {output_path}")
@@ -1706,6 +1443,10 @@ def main():
         "size_attaque", "size_defense", "ratio_ad_size",
         "flow_total_qualifie", "flow_au_mur", "n_au_mur",
         "n_flux_qualifie", "score_conviction",
+        # New macro columns
+        "verdict_agrege", "pct_dominant", "conviction_agregee", "conviction_score",
+        "ratio_ad_agrege", "val_attaque_musd", "val_defense_musd",
+        "call_value_musd", "put_value_musd", "put_call_ratio", "camp_dominant",
     ]
     history_row = select_cols(wall_verdict, history_cols)
     history_row["signal_date"]   = date.today() - timedelta(days=1)
@@ -1726,7 +1467,7 @@ def main():
     history.to_csv(HISTORY_FILE, index=False)
     print(f"[ok] Appended {len(history_row)} row(s) to {HISTORY_FILE}")
 
-    return wall_verdict_out, flow_scored_out, macro_summary
+    return wall_verdict_out, flow_scored_out, macro_composite_kv
 
 
 # ===========================================================================
@@ -1936,6 +1677,9 @@ def _run_tests():
             rows.append({
                 "ticker": "SPY", "duration_bucket": "short",
                 "ticker_name": "SPDR", "underlying_price": 540.0,
+                "option_type": "CALL" if i % 2 == 0 else "PUT",
+                "strike": 550.0, "dte": 3.0,
+                "total_value_num": 1_000_000.0, "total_size": 400.0,
                 "wall_type": "CALL_WALL", "wall_option_type": "CALL",
                 "wall_strike": 560.0, "wall_oi": 80_000, "wall_dte": 3.0,
                 "wall_exp": "2026-01-03", "norm_dist_wall": 4.0, "wall_score": 6.93,
@@ -1947,6 +1691,8 @@ def _run_tests():
                 "ctr_attaque": 100.0 if i < 7 else 0.0,
                 "ctr_defense": 0.0 if i < 7 else 100.0,
                 "at_wall_num": 0, "flow_au_mur_val": 0.0,
+                "verdict": "Resistance menacee" if i < 7 else "Resistance tenue",
+                "conviction": "FORTE",
             })
         fs_fix = pd.DataFrame(rows)
 
@@ -1954,14 +1700,14 @@ def _run_tests():
         check("aggregate_verdict returns 6 rows", len(verdict) == 6, f"got {len(verdict)}")
 
         spy_short_v = verdict[(verdict["ticker"] == "SPY") & (verdict["duration_bucket"] == "short")]
-        check("SPY short has verdict (not Donnees insuffisantes)",
-              not spy_short_v.empty and spy_short_v.iloc[0]["verdict"] != "Donnees insuffisantes",
-              spy_short_v[["verdict"]].to_string() if not spy_short_v.empty else "empty")
+        check("SPY short has verdict_agrege = BULL",
+              not spy_short_v.empty and spy_short_v.iloc[0]["verdict_agrege"] == "BULL",
+              spy_short_v[["verdict_agrege"]].to_string() if not spy_short_v.empty else "empty")
 
         qqq_long_v = verdict[(verdict["ticker"] == "QQQ") & (verdict["duration_bucket"] == "long")]
-        check("QQQ long -> Donnees insuffisantes",
-              not qqq_long_v.empty and qqq_long_v.iloc[0]["verdict"] == "Donnees insuffisantes",
-              qqq_long_v[["verdict"]].to_string() if not qqq_long_v.empty else "empty")
+        check("QQQ long -> verdict_agrege = NEUTRE (empty group)",
+              not qqq_long_v.empty and qqq_long_v.iloc[0]["verdict_agrege"] == "NEUTRE",
+              qqq_long_v[["verdict_agrege"]].to_string() if not qqq_long_v.empty else "empty")
 
     except Exception as e:
         print(f"  [FAIL] T5 raised: {e}")
@@ -1969,68 +1715,26 @@ def _run_tests():
         failed += 1
 
     # -----------------------------------------------------------------------
-    # T6 -- build_macro_composite: breadth / divergence flags
+    # T6 -- build_macro_composite: flat KV table
     # -----------------------------------------------------------------------
     print("\n--- T6: build_macro_composite ---")
     try:
         vdict = pd.DataFrame([
-            {"ticker": "SPY", "duration_bucket": "short", "wall_type": "CALL_WALL",
-             "verdict": "Resistance menacee", "conviction": "FORTE",
-             "ratio_ad": 2.5, "part_attaque": 70.0},
-            {"ticker": "SPY", "duration_bucket": "mid", "wall_type": "CALL_WALL",
-             "verdict": "Resistance menacee", "conviction": "FORTE",
-             "ratio_ad": 2.5, "part_attaque": 70.0},
-            {"ticker": "SPY", "duration_bucket": "long", "wall_type": "CALL_WALL",
-             "verdict": "Resistance menacee", "conviction": "FORTE",
-             "ratio_ad": 2.5, "part_attaque": 70.0},
-            {"ticker": "QQQ", "duration_bucket": "short", "wall_type": "PUT_WALL",
-             "verdict": "Support menace", "conviction": "FORTE",
-             "ratio_ad": 2.5, "part_attaque": 70.0},
-            {"ticker": "QQQ", "duration_bucket": "mid", "wall_type": "CALL_WALL",
-             "verdict": "Equilibre", "conviction": "FAIBLE",
-             "ratio_ad": 1.0, "part_attaque": 50.0},
-            {"ticker": "QQQ", "duration_bucket": "long", "wall_type": "CALL_WALL",
-             "verdict": "Equilibre", "conviction": "FAIBLE",
-             "ratio_ad": 1.0, "part_attaque": 50.0},
+            {"ticker": "SPY", "duration_bucket": "short", "n_flux": 25, "verdict_agrege": "BULL", "conviction_score": 2.8, "camp_dominant": "ATTAQUE", "wall_1_type": "CALL_WALL", "wall_1_strike": 560.0, "wall_1_score": 5.0, "wall_1_dte": 3, "put_value_musd": 1.0, "call_value_musd": 2.0},
+            {"ticker": "SPY", "duration_bucket": "mid",   "n_flux": 15, "verdict_agrege": "BULL", "conviction_score": 2.2, "camp_dominant": "ATTAQUE", "wall_1_type": "CALL_WALL", "wall_1_strike": 570.0, "wall_1_score": 8.0, "wall_1_dte": 14, "put_value_musd": 1.0, "call_value_musd": 2.0},
+            {"ticker": "SPY", "duration_bucket": "long",  "n_flux": 10, "verdict_agrege": "BULL", "conviction_score": 1.8, "camp_dominant": "DEFENSE", "wall_1_type": "CALL_WALL", "wall_1_strike": 580.0, "wall_1_score": 12.0, "wall_1_dte": 30, "put_value_musd": 1.0, "call_value_musd": 2.0},
+            {"ticker": "QQQ", "duration_bucket": "short", "n_flux": 30, "verdict_agrege": "BEAR", "conviction_score": 2.5, "camp_dominant": "DEFENSE", "wall_1_type": "PUT_WALL",  "wall_1_strike": 480.0, "wall_1_score": 4.0, "wall_1_dte": 3, "put_value_musd": 3.0, "call_value_musd": 1.0},
+            {"ticker": "QQQ", "duration_bucket": "mid",   "n_flux": 5,  "verdict_agrege": "NEUTRE", "conviction_score": 1.0, "camp_dominant": "INDETERMINE", "wall_1_type": None, "wall_1_strike": None, "wall_1_score": None, "wall_1_dte": None, "put_value_musd": 0.0, "call_value_musd": 0.0},
+            {"ticker": "QQQ", "duration_bucket": "long",  "n_flux": 5,  "verdict_agrege": "NEUTRE", "conviction_score": 1.0, "camp_dominant": "INDETERMINE", "wall_1_type": None, "wall_1_strike": None, "wall_1_score": None, "wall_1_dte": None, "put_value_musd": 0.0, "call_value_musd": 0.0},
         ])
-        summary, detail = build_macro_composite(vdict)
+        comp = build_macro_composite(vdict).set_index("indicateur")["valeur"].to_dict()
 
-        check("breadth_bullish_count = 3",
-              int(summary.iloc[0]["breadth_bullish_count"]) == 3)
-        check("breadth_bearish_count = 1",
-              int(summary.iloc[0]["breadth_bearish_count"]) == 1)
-        check("composite_score = 2",
-              int(summary.iloc[0]["composite_score"]) == 2)
-        check("composite_label = Bullish",
-              summary.iloc[0]["composite_label"] == "Bullish")
-        check("cross_ticker_divergence_short = True",
-              bool(summary.iloc[0]["cross_ticker_divergence_short"]) is True)
-        check("cross_ticker_divergence_mid = False",
-              bool(summary.iloc[0]["cross_ticker_divergence_mid"]) is False)
-        check("term_structure_divergence_SPY = False",
-              bool(summary.iloc[0]["term_structure_divergence_SPY"]) is False)
-        check("term_structure_divergence_QQQ = False",
-              bool(summary.iloc[0]["term_structure_divergence_QQQ"]) is False)
-
-        # All 6 bullish
-        vdict_bull = vdict.copy()
-        vdict_bull["wall_type"] = "CALL_WALL"
-        vdict_bull["verdict"]   = "Resistance menacee"
-        s2, _ = build_macro_composite(vdict_bull)
-        check("All 6 bullish -> composite_score=6",
-              int(s2.iloc[0]["composite_score"]) == 6)
-        check("All 6 bullish -> Strongly Bullish",
-              s2.iloc[0]["composite_label"] == "Strongly Bullish")
-
-        # All 6 bearish
-        vdict_bear = vdict.copy()
-        vdict_bear["wall_type"] = "PUT_WALL"
-        vdict_bear["verdict"]   = "Support menace"
-        s3, _ = build_macro_composite(vdict_bear)
-        check("All 6 bearish -> composite_score=-6",
-              int(s3.iloc[0]["composite_score"]) == -6)
-        check("All 6 bearish -> Strongly Bearish",
-              s3.iloc[0]["composite_label"] == "Strongly Bearish")
+        check("biais_global = BULL (n_bull=3, n_bear=1)", comp.get("biais_global") == "BULL", str(comp))
+        check("score_net = 2", str(comp.get("score_net")) == "2", str(comp))
+        check("divergence_cross_ticker = short", comp.get("divergence_cross_ticker") == "short", str(comp))
+        check("horizon_plus_lisible = SPY short", "SPY short" in str(comp.get("horizon_plus_lisible")), str(comp))
+        check("mur_le_plus_fort = QQQ PUT_WALL 480.0", "QQQ PUT_WALL" in str(comp.get("mur_le_plus_fort")), str(comp))
+        check("regime_defensif = 33.3%", comp.get("regime_defensif") == "33.3%", str(comp))
 
     except Exception as e:
         print(f"  [FAIL] T6 raised: {e}")
