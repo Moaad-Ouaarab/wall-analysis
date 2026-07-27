@@ -5,14 +5,20 @@ Synchronized with SAS PROC SQL reference implementation (proq2.sql).
 
 import glob
 import os
+import re
 import sys
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import requests
+from dotenv import load_dotenv
 from openpyxl import load_workbook
 from openpyxl.styles import Font
+
+load_dotenv()
 
 # Global parameters and threshold constants matching Module 0 of proq2.sql.
 DOWNLOADS_DIR       = "optioncharts_downloads"
@@ -42,6 +48,13 @@ SIDE_THRESHOLD      = 0.6
 DECAY_EM            = 2
 MIN_FLUX_VERDICT    = 3
 EM_MULTIPLIER       = 5
+
+# Max pain scraping parameters
+OPTIONCHARTS_EMAIL    = os.environ.get("OPTIONCHARTS_EMAIL", "")
+OPTIONCHARTS_PASSWORD = os.environ.get("OPTIONCHARTS_PASSWORD", "")
+BASE_URL              = "https://optioncharts.io"
+LOGIN_PAGE_URL        = f"{BASE_URL}/users/sign_in"
+MAX_PAIN_PAUSE        = 0.5
 
 
 # Utility helpers for text parsing, date normalization, column stripping, and safe selection.
@@ -75,6 +88,141 @@ def latest_file(basename):
     if not matches:
         raise FileNotFoundError(f"No file matching '{basename}.csv' in {DOWNLOADS_DIR}")
     return matches[-1]
+
+
+def get_authenticity_token(session):
+    resp = session.get(LOGIN_PAGE_URL, timeout=15)
+    resp.raise_for_status()
+    match = re.search(r'name="authenticity_token"\s+value="([^"]+)"', resp.text)
+    if not match:
+        raise RuntimeError("[login] authenticity_token not found - login page HTML may have changed.")
+    return match.group(1)
+
+
+def get_csrf_token(session):
+    resp = session.get(BASE_URL, timeout=15)
+    resp.raise_for_status()
+    match = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', resp.text)
+    if match:
+        return match.group(1)
+    return None
+
+
+def get_max_pain_session():
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+        "Accept-Encoding": "gzip, deflate, br",
+        "DNT": "1",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Cache-Control": "max-age=0",
+    })
+
+    if OPTIONCHARTS_EMAIL and OPTIONCHARTS_PASSWORD:
+        try:
+            token = get_authenticity_token(session)
+            payload = {
+                "authenticity_token": token,
+                "user[email]": OPTIONCHARTS_EMAIL,
+                "user[password]": OPTIONCHARTS_PASSWORD,
+                "user[remember_me]": "0",
+                "commit": "Sign in",
+            }
+            resp = session.post(LOGIN_PAGE_URL, data=payload, timeout=15, allow_redirects=True)
+            resp.raise_for_status()
+            if "/users/sign_out" in resp.text or "is_user_premium" in resp.text:
+                print("[login] Successfully logged in for max pain scraping.")
+            else:
+                print("[warning] Max pain login may have failed; continuing anyway.")
+        except Exception as e:
+            print(f"[warning] Could not log in for max pain scraping ({e}); continuing without login.")
+    else:
+        print("[warning] OPTIONCHARTS_EMAIL/PASSWORD not set; max pain scraping may fail if login is required.")
+
+    # Grab a fresh CSRF token for subsequent AJAX calls
+    csrf = get_csrf_token(session)
+    if csrf:
+        session.headers.update({
+            "X-CSRF-Token": csrf,
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": BASE_URL,
+        })
+    else:
+        print("[warning] Could not extract CSRF token; async requests may fail.")
+
+    return session
+
+
+def fetch_max_pain(ticker, exp_date, session):
+    if pd.isna(exp_date):
+        return np.nan
+
+    date_str = pd.to_datetime(exp_date).strftime("%Y-%m-%d")
+    # Use the async endpoint that returns the multi expiry summary table with Max Pain
+    url = f"{BASE_URL}/async/multi_expiry_summary_table?ticker={ticker}"
+
+    try:
+        resp = session.get(url, timeout=15)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"[warning] Failed to fetch {url} for max pain: {e}")
+        return np.nan
+
+    html = resp.text
+
+    # Search for the expiration date link anywhere in the HTML,
+    # then extract the enclosing <tr>...</tr>.  Handle both
+    # literal colons (:w, :m) and URL-encoded versions (%3Aw, %3Am).
+    date_patterns = [
+        rf'expiration_dates={re.escape(date_str)}:[wm]',
+        rf'expiration_dates={re.escape(date_str)}%3A[wm]',
+    ]
+
+    row_html = None
+    for pattern in date_patterns:
+        match = re.search(pattern, html, re.IGNORECASE)
+        if match:
+            pos = match.start()
+            tr_start = html.rfind('<tr', 0, pos)
+            tr_end = html.find('</tr>', pos)
+            if tr_start != -1 and tr_end != -1:
+                row_html = html[tr_start:tr_end + 5]
+                break
+
+    if not row_html:
+        # Save debug HTML so the user can inspect what was returned
+        debug_path = os.path.join(os.getcwd(), f"debug_max_pain_{ticker}.html")
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"[warning] No expiration row found for {ticker} {date_str} (debug saved to {debug_path})")
+        return np.nan
+
+    # Extract all <td> contents from the matched row
+    tds = re.findall(r'<td[^>]*>(.*?)</td>', row_html, re.DOTALL)
+
+    if len(tds) < 10:
+        print(f"[warning] Not enough columns in row for {ticker} {date_str} (found {len(tds)})")
+        return np.nan
+
+    # Max Pain is the 10th <td> (index 9)
+    max_pain_html = tds[9]
+    max_pain_text = re.sub(r'<[^>]+>', '', max_pain_html).strip()
+
+    if not max_pain_text:
+        return np.nan
+
+    try:
+        return float(max_pain_text.replace(',', '').replace('$', ''))
+    except ValueError:
+        print(f"[warning] Could not parse max pain '{max_pain_text}' for {ticker} {date_str}")
+        return np.nan
 
 
 # Module 0: Loads and cleans all CSV inputs from the downloads folder and market cap file.
@@ -332,7 +480,7 @@ def aggregate_verdict(flow_sided):
     agg = f.groupby("ticker", as_index=False).agg(
         ticker_name=("ticker_name", "first"), spot=("underlying_price", "first"),
         wall_type=("wall_type", "first"), wall_option_type=("wall_option_type", "first"),
-        wall_strike=("wall_strike", "first"), wall_oi=("wall_oi", "first"), wall_dte=("wall_dte", "first"),
+        wall_strike=("wall_strike", "first"), wall_oi=("wall_oi", "first"), wall_dte=("wall_dte", "first"), wall_exp=("wall_exp", "first"),
         norm_dist_wall=("norm_dist_wall", "first"), wall_score=("wall_score", "first"), near_wall=("near_wall", "first"),
         expected_move_1d=("expected_move_1d", "first"), iv_rank=("iv_rank", "first"),
         n_flux_rayon=("dans_rayon", "sum"),
@@ -405,6 +553,7 @@ def apply_formatting(path, wall_verdict_cols, flow_scored_cols):
         "n_flux_rayon", "n_attaque", "n_defense", "n_indetermine", "n_au_mur", "total_value_num", "total_size", "average_price", "intrinsic_value",
         "time_value", "implied_volatility_30d", "iv_rank", "underlying_price", "strike", "bid_at_execution", "ask_at_execution", "ticker_oi",
         "Strike", "DTE", "Dist EM", "N att", "N def", "Flux attaque", "Flux defense", "Ratio", "% att",
+        "Underlying Price", "Max Pain",
     ])
     date_fields = {"wall_exp", "expiration_date"}
 
@@ -439,19 +588,31 @@ def main():
     wall_verdict    = aggregate_verdict(flow_sided)
     flow_scored     = build_flow_scored(flow_sided, wall_verdict)
 
-    restitution_cols = ["ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque", "verdict", "conviction", "coherence"]
-    rename_map = {"wall_type": "Mur", "wall_strike": "Strike", "wall_dte": "DTE", "norm_dist_wall": "Dist EM", "n_attaque": "N att", "n_defense": "N def", "flow_attaque": "Flux attaque", "flow_defense": "Flux defense", "ratio_ad": "Ratio", "part_attaque": "% att"}
+    # Fetch max pain for all tickers from optioncharts.io
+    print("[info] Fetching max pain from optioncharts.io...")
+    max_pain_session = get_max_pain_session()
+    max_pain_values = []
+    for idx, row in wall_verdict.iterrows():
+        mp = fetch_max_pain(row["ticker"], row["wall_exp"], max_pain_session)
+        max_pain_values.append(mp)
+        time.sleep(MAX_PAIN_PAUSE)
+    wall_verdict["max_pain"] = max_pain_values
+
+    restitution_cols = ["ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "spot", "max_pain", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque", "verdict", "conviction", "coherence"]
+    rename_map = {"wall_type": "Mur", "wall_strike": "Strike", "wall_dte": "DTE", "norm_dist_wall": "Dist EM", "spot": "Underlying Price", "max_pain": "Max Pain", "n_attaque": "N att", "n_defense": "N def", "flow_attaque": "Flux attaque", "flow_defense": "Flux defense", "ratio_ad": "Ratio", "part_attaque": "% att"}
 
     wall_verdict_filtered = wall_verdict[wall_verdict["verdict"] != "Donnees insuffisantes"].copy()
     wall_verdict_out = wall_verdict_filtered[restitution_cols].rename(columns=rename_map)
 
     # Format output presentation floats to 2 decimal places and prices with $ symbol
-    wall_verdict_out["Strike"]       = wall_verdict_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Dist EM"]      = wall_verdict_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio"]        = wall_verdict_out["Ratio"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["% att"]        = wall_verdict_out["% att"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Flux attaque"] = wall_verdict_out["Flux attaque"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Flux defense"] = wall_verdict_out["Flux defense"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Strike"]            = wall_verdict_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Dist EM"]           = wall_verdict_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Underlying Price"]  = wall_verdict_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Max Pain"]          = wall_verdict_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Ratio"]             = wall_verdict_out["Ratio"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["% att"]             = wall_verdict_out["% att"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Flux attaque"]      = wall_verdict_out["Flux attaque"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Flux defense"]      = wall_verdict_out["Flux defense"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
 
     flow_scored_cols = ["signal_id", "ticker", "ticker_name", "option_type", "strike", "expiration_date", "dte", "total_value_num", "total_size", "average_price", "bid_at_execution", "ask_at_execution", "trade_side", "position_ratio", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "dist_flux_mur_em", "poids_flux", "camp", "val_attaque", "val_defense", "ctr_attaque", "ctr_defense", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense"]
     flow_scored_out  = select_cols(flow_scored, flow_scored_cols)
@@ -471,7 +632,7 @@ def main():
     apply_formatting(output_path, list(wall_verdict_out.columns), flow_scored_cols)
     print(f"[ok] Wrote {output_path}")
 
-    history_cols = ["ticker", "ticker_name", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque", "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank", "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie", "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction"]
+    history_cols = ["ticker", "ticker_name", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque", "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank", "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie", "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain"]
     history_row = select_cols(wall_verdict, history_cols)
     history_row["signal_date"]   = date.today() - timedelta(days=1)
     history_row["date_inserted"] = date.today()
