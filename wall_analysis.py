@@ -1,9 +1,10 @@
 """
-wall_analysis.py — Option Charts Wall & Flow Analysis Engine v3
-Synchronized with SAS PROC SQL reference implementation (proq2.sql).
+wall_analysis.py — Option Charts Wall & Flow Analysis Engine v4
+Synchronized with SAS PROC SQL reference implementation (proq2.sql v4).
 """
 
 import glob
+import math
 import os
 import re
 import sys
@@ -20,7 +21,7 @@ from openpyxl.styles import Font
 
 load_dotenv()
 
-# Global parameters and threshold constants matching Module 0 of proq2.sql.
+# Global parameters and threshold constants matching Module 0 of proq2.sql v4.
 DOWNLOADS_DIR       = "optioncharts_downloads"
 MARKET_CAP_FILE     = "market_cap.csv"
 OUTPUT_XLSX         = "wall_analysis_output.xlsx"
@@ -48,6 +49,13 @@ SIDE_THRESHOLD      = 0.6
 DECAY_EM            = 2
 MIN_FLUX_VERDICT    = 3
 EM_MULTIPLIER       = 5
+
+# v4 Parameter additions
+TD_RATIO            = 0.6904   # 252/365, calendar -> trading days
+P_TOUCH_MIN         = 0.60
+USE_GAMMA_WEIGHT    = True
+BASE_VERDICT        = "GAMMA"  # "GAMMA" or "DOLLAR"
+ACTIONABLE_MIN_FLOW = 2_000_000
 
 # Max pain scraping parameters
 OPTIONCHARTS_EMAIL    = os.environ.get("OPTIONCHARTS_EMAIL", "")
@@ -88,6 +96,11 @@ def latest_file(basename):
     if not matches:
         raise FileNotFoundError(f"No file matching '{basename}.csv' in {DOWNLOADS_DIR}")
     return matches[-1]
+
+
+def norm_cdf(x):
+    """Standard normal cumulative distribution function using math.erf."""
+    return 0.5 * (1.0 + np.vectorize(math.erf)(x / np.sqrt(2.0)))
 
 
 def get_authenticity_token(session):
@@ -177,12 +190,10 @@ def fetch_max_pain(ticker, exp_date, session):
 
     html = resp.text
 
-    # Search for the expiration date link anywhere in the HTML,
-    # then extract the enclosing <tr>...</tr>.  Handle both
-    # literal colons (:w, :m) and URL-encoded versions (%3Aw, %3Am).
     date_patterns = [
         rf'expiration_dates={re.escape(date_str)}:[wm]',
         rf'expiration_dates={re.escape(date_str)}%3A[wm]',
+        rf'expiration_dates={re.escape(date_str)}',
     ]
 
     row_html = None
@@ -197,21 +208,18 @@ def fetch_max_pain(ticker, exp_date, session):
                 break
 
     if not row_html:
-        # Save debug HTML so the user can inspect what was returned
         debug_path = os.path.join(os.getcwd(), f"debug_max_pain_{ticker}.html")
         with open(debug_path, "w", encoding="utf-8") as f:
             f.write(html)
         print(f"[warning] No expiration row found for {ticker} {date_str} (debug saved to {debug_path})")
         return np.nan
 
-    # Extract all <td> contents from the matched row
     tds = re.findall(r'<td[^>]*>(.*?)</td>', row_html, re.DOTALL)
 
     if len(tds) < 10:
         print(f"[warning] Not enough columns in row for {ticker} {date_str} (found {len(tds)})")
         return np.nan
 
-    # Max Pain is the 10th <td> (index 9)
     max_pain_html = tds[9]
     max_pain_text = re.sub(r'<[^>]+>', '', max_pain_html).strip()
 
@@ -236,16 +244,16 @@ def load_inputs():
         "unusual":  "unusual_options_activity_stock_contracts",
         "flow":     "options_flow_stock",
     }
-    dfs = {k: strip_columns(pd.read_csv(latest_file(v))) for k, v in names.items()}
+    dfs = {k: strip_columns(pd.read_csv(latest_file(v), on_bad_lines="skip")) for k, v in names.items()}
     if os.path.exists(MARKET_CAP_FILE):
-        cap_df = strip_columns(pd.read_csv(MARKET_CAP_FILE))
+        cap_df = strip_columns(pd.read_csv(MARKET_CAP_FILE, on_bad_lines="skip"))
     else:
         print(f"[warning] {MARKET_CAP_FILE} not found — capitalisation filter skipped.")
         cap_df = pd.DataFrame(columns=["ticker", "capitalisation"])
     return dfs["ticker"], dfs["contract"], dfs["oi"], dfs["high_iv"], dfs["low_iv"], dfs["unusual"], dfs["flow"], cap_df
 
 
-# Module 1: Filters raw options flow by DTE and execution type, then assigns 1-indexed signal IDs.
+# Module 1: Filters raw options flow by DTE, execution type, missing value, and premium threshold.
 def build_flow_base(flow_df):
     f = flow_df.copy()
     f["option_type"] = f["option_type"].astype(str).str.upper().str.strip()
@@ -255,6 +263,14 @@ def build_flow_base(flow_df):
     f["is_sweep"] = f["flow_type"].str.contains("SWEEP", na=False)
     f["is_block"] = f["flow_type"].str.contains("BLOCK", na=False)
     f["total_value_num"] = parse_numeric(f["total_value"])
+
+    before = len(f)
+    f = f[f["total_value_num"].notna()]
+    log_filter("drop missing total_value_num", before, len(f))
+
+    before = len(f)
+    f = f[f["total_value_num"] >= MIN_PREMIUM]
+    log_filter("min_premium", before, len(f))
 
     before = len(f)
     f = f[f["dte"].isna() | (f["dte"] <= MAX_DTE)]
@@ -352,7 +368,7 @@ def enrich_flow(flow_base, ticker_df, walls_df, cap_df, high_iv_df, low_iv_df, c
     return f
 
 
-# Module 4: Computes time value, expected move, and selects the single most relevant wall per ticker.
+# Module 4: Computes time value, expected move, selects wall, and calculates v4 reach probability (p_touch).
 def compute_indicators_and_select_wall(df):
     df = df.copy()
 
@@ -408,6 +424,12 @@ def compute_indicators_and_select_wall(df):
     df["wall_franchi"] = (((df["wall_option_type"] == "CALL") & (df["underlying_price"] > df["wall_strike"])) | ((df["wall_option_type"] == "PUT") & (df["underlying_price"] < df["wall_strike"])))
     df["near_wall"] = df["norm_dist_wall"].notna() & (df["norm_dist_wall"] <= NEAR_EM_MULT)
 
+    # v4 Reach Probability Model
+    df["portee_dispo"] = np.where(df["wall_dte"] > 0, np.sqrt(TD_RATIO * df["wall_dte"]), np.nan)
+    df["z_wall"]       = np.where(df["portee_dispo"] > 0, df["norm_dist_wall"] / df["portee_dispo"], np.nan)
+    df["p_touch"]      = np.where(df["z_wall"].notna(), np.minimum(1.0, 2.0 * norm_cdf(-df["z_wall"])), np.nan)
+    df["atteignable"]  = df["p_touch"].notna() & (df["p_touch"] >= P_TOUCH_MIN)
+
     has_wall = df["wall_strike"].notna()
     at_wall_mask    = has_wall & (df["strike"].round(2) == df["wall_strike"].round(2))
     above_wall_mask = has_wall & ~at_wall_mask & (df["strike"] > df["wall_strike"])
@@ -429,7 +451,7 @@ def compute_indicators_and_select_wall(df):
     return df.drop(columns=[c for c in drop_cols if c in df.columns])
 
 
-# Module 5bis.1: Evaluates execution side within the bid/ask spread and classifies flows into ATTAQUE or DEFENSE camps.
+# Module 5bis.1: Evaluates execution side and classifies flow into ATTAQUE/DEFENSE and GAMMA/DIRECTIONNEL channels.
 def derive_trade_side_and_camp(df):
     df = df.copy()
 
@@ -467,13 +489,35 @@ def derive_trade_side_and_camp(df):
     df["ctr_attaque"] = np.where(is_att, df["total_size"] * df["poids_flux"], 0)
     df["ctr_defense"] = np.where(is_def, df["total_size"] * df["poids_flux"], 0)
 
+    # v4 Gamma & Directional channel split
+    df["gamma_shares"] = np.where(df["dte"] > 0, df["total_size"] / np.sqrt(df["dte"]), np.nan)
+    df["canal"] = np.where(df["camp"].isin(["ATTAQUE", "DEFENSE"]),
+                            np.where(df["same_type"], "GAMMA", "DIRECTIONNEL"), "")
+
+    df["poids_meca"] = np.where(USE_GAMMA_WEIGHT & df["gamma_shares"].notna(),
+                                 df["gamma_shares"] * df["poids_flux"],
+                                 df["total_value_num"] * df["poids_flux"])
+
+    is_gam = df["canal"] == "GAMMA"
+    is_dir = df["canal"] == "DIRECTIONNEL"
+
+    df["gam_attaque"] = np.where(is_gam & is_att, df["poids_meca"], 0)
+    df["gam_defense"] = np.where(is_gam & is_def, df["poids_meca"], 0)
+    df["dir_attaque"] = np.where(is_dir & is_att, df["val_attaque"], 0)
+    df["dir_defense"] = np.where(is_dir & is_def, df["val_defense"], 0)
+
+    df["is_gam_att"] = is_gam & is_att
+    df["is_gam_def"] = is_gam & is_def
+    df["is_dir_att"] = is_dir & is_att
+    df["is_dir_def"] = is_dir & is_def
+
     df["at_wall_num"]     = df["at_wall"].astype(int)
     df["flow_au_mur_val"] = df["at_wall_num"] * df["total_value_num"]
 
     return df
 
 
-# Module 5bis.2-3: Aggregates weighted flow metrics per ticker to compute ratios, verdict, conviction, and coherence.
+# Module 5bis.2-3: Aggregates channel metrics, computes pilot ratios, verdict, conviction, and actionable shortlist status.
 def aggregate_verdict(flow_sided):
     f = flow_sided[flow_sided["wall_type"] != "AUCUN"].copy()
 
@@ -482,6 +526,7 @@ def aggregate_verdict(flow_sided):
         wall_type=("wall_type", "first"), wall_option_type=("wall_option_type", "first"),
         wall_strike=("wall_strike", "first"), wall_oi=("wall_oi", "first"), wall_dte=("wall_dte", "first"), wall_exp=("wall_exp", "first"),
         norm_dist_wall=("norm_dist_wall", "first"), wall_score=("wall_score", "first"), near_wall=("near_wall", "first"),
+        portee_dispo=("portee_dispo", "first"), z_wall=("z_wall", "first"), p_touch=("p_touch", "first"), atteignable=("atteignable", "first"),
         expected_move_1d=("expected_move_1d", "first"), iv_rank=("iv_rank", "first"),
         n_flux_rayon=("dans_rayon", "sum"),
         n_attaque=("camp", lambda s: (s == "ATTAQUE").sum()),
@@ -489,6 +534,10 @@ def aggregate_verdict(flow_sided):
         n_indetermine=("camp", lambda s: (s == "INDETERMINE").sum()),
         flow_attaque=("val_attaque", "sum"), flow_defense=("val_defense", "sum"),
         size_attaque=("ctr_attaque", "sum"), size_defense=("ctr_defense", "sum"),
+        gam_attaque=("gam_attaque", "sum"), gam_defense=("gam_defense", "sum"),
+        dir_attaque=("dir_attaque", "sum"), dir_defense=("dir_defense", "sum"),
+        n_gam_att=("is_gam_att", "sum"), n_gam_def=("is_gam_def", "sum"),
+        n_dir_att=("is_dir_att", "sum"), n_dir_def=("is_dir_def", "sum"),
         n_au_mur=("at_wall_num", "sum"), flow_au_mur=("flow_au_mur_val", "sum"),
     )
 
@@ -498,7 +547,18 @@ def aggregate_verdict(flow_sided):
     agg["part_attaque"] = np.where(agg["flow_total_qualifie"] > 0, agg["flow_attaque"] / agg["flow_total_qualifie"] * 100, np.nan)
     agg["n_flux_qualifie"] = agg["n_attaque"] + agg["n_defense"]
 
-    cond_v = [agg["n_flux_qualifie"] < MIN_FLUX_VERDICT, agg["ratio_ad"] >= 2.0, agg["ratio_ad"] >= 1.2, agg["ratio_ad"] >= 0.8, agg["ratio_ad"] >= 0.5, agg["ratio_ad"].notna()]
+    # Channel ratios
+    agg["ratio_gam"] = np.where(agg["gam_defense"] > 0, agg["gam_attaque"] / agg["gam_defense"], np.where(agg["gam_attaque"] > 0, 99, np.nan))
+    agg["ratio_dir"] = np.where(agg["dir_defense"] > 0, agg["dir_attaque"] / agg["dir_defense"], np.where(agg["dir_attaque"] > 0, 99, np.nan))
+
+    n_gam_qualifie = agg["n_gam_att"] + agg["n_gam_def"]
+    n_dir_qualifie = agg["n_dir_att"] + agg["n_dir_def"]
+
+    use_gamma = (BASE_VERDICT == "GAMMA") & (n_gam_qualifie >= MIN_FLUX_VERDICT) & agg["ratio_gam"].notna()
+    agg["ratio_pilote"] = np.where(use_gamma, agg["ratio_gam"], agg["ratio_ad"])
+    agg["canal_pilote"] = np.where(use_gamma, "GAMMA", "DOLLAR")
+
+    cond_v = [agg["n_flux_qualifie"] < MIN_FLUX_VERDICT, agg["ratio_pilote"] >= 2.0, agg["ratio_pilote"] >= 1.2, agg["ratio_pilote"] >= 0.8, agg["ratio_pilote"] >= 0.5, agg["ratio_pilote"].notna()]
     choices_cw = ["Donnees insuffisantes", "Resistance menacee", "Resistance fragile", "Equilibre", "Resistance tenue", "Resistance solide"]
     choices_pw = ["Donnees insuffisantes", "Support menace", "Support fragile", "Equilibre", "Support tenu", "Support solide"]
 
@@ -514,19 +574,35 @@ def aggregate_verdict(flow_sided):
     agg.loc[(agg["flow_total_qualifie"] >= 5_000_000) & (agg["flow_total_qualifie"] < 20_000_000), "score_conviction"] += 20
     agg.loc[(agg["flow_total_qualifie"] >= 1_000_000) & (agg["flow_total_qualifie"] < 5_000_000), "score_conviction"] += 10
 
-    agg.loc[agg["near_wall"], "score_conviction"] += 20
+    # Tiered p_touch conviction bonus
+    p_touch_bonus = np.select(
+        [agg["p_touch"] >= 0.75, agg["p_touch"] >= 0.60, agg["p_touch"] >= 0.40],
+        [25, 15, 5], default=0
+    )
+    agg["score_conviction"] += p_touch_bonus
     agg.loc[agg["n_au_mur"] > 0, "score_conviction"] += 10
 
     agg["conviction"] = np.select([agg["score_conviction"] >= 70, agg["score_conviction"] >= 45], ["FORTE", "MOYENNE"], default="FAIBLE")
     cond_coh = [agg["ratio_ad"].isna() | agg["ratio_ad_size"].isna(), ((agg["ratio_ad"] >= 1) & (agg["ratio_ad_size"] >= 1)) | ((agg["ratio_ad"] < 1) & (agg["ratio_ad_size"] < 1))]
     agg["coherence"] = np.select(cond_coh, ["ND", "CONFIRME"], default="DIVERGENT")
 
-    return agg.sort_values(["score_conviction", "wall_score"], ascending=[False, True]).reset_index(drop=True)
+    cond_align = [agg["ratio_gam"].isna() | agg["ratio_dir"].isna() | (n_gam_qualifie < MIN_FLUX_VERDICT) | (n_dir_qualifie < MIN_FLUX_VERDICT),
+                  ((agg["ratio_gam"] >= 1) & (agg["ratio_dir"] >= 1)) | ((agg["ratio_gam"] < 1) & (agg["ratio_dir"] < 1))]
+    agg["alignement"] = np.select(cond_align, ["ND", "ALIGNE"], default="OPPOSE")
+
+    agg["actionnable"] = (
+        (agg["p_touch"] >= P_TOUCH_MIN)
+        & (agg["flow_total_qualifie"] >= ACTIONABLE_MIN_FLOW)
+        & (agg["n_flux_qualifie"] >= MIN_FLUX_VERDICT)
+        & ((agg["ratio_pilote"] >= 2.0) | (agg["ratio_pilote"] <= 0.5))
+    )
+
+    return agg.sort_values(["actionnable", "score_conviction", "z_wall"], ascending=[False, False, True]).reset_index(drop=True)
 
 
 # Module 5bis.4: Joins aggregate ticker verdict metrics back onto individual flow signals.
 def build_flow_scored(flow_sided, wall_verdict):
-    v = wall_verdict[["ticker", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "flow_attaque", "flow_defense"]].rename(
+    v = wall_verdict[["ticker", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "flow_attaque", "flow_defense", "ratio_pilote", "canal_pilote", "p_touch", "alignement", "actionnable"]].rename(
         columns={"flow_attaque": "tk_flow_attaque", "flow_defense": "tk_flow_defense"}
     )
     return flow_sided.merge(v, on="ticker", how="left")
@@ -553,7 +629,7 @@ def apply_formatting(path, wall_verdict_cols, flow_scored_cols):
         "n_flux_rayon", "n_attaque", "n_defense", "n_indetermine", "n_au_mur", "total_value_num", "total_size", "average_price", "intrinsic_value",
         "time_value", "implied_volatility_30d", "iv_rank", "underlying_price", "strike", "bid_at_execution", "ask_at_execution", "ticker_oi",
         "Strike", "DTE", "Dist EM", "N att", "N def", "Flux attaque", "Flux defense", "Ratio", "% att",
-        "Underlying Price", "Max Pain",
+        "Underlying Price", "Max Pain", "P(Touch)", "Ratio Pilote", "N Flux", "Flux Total", "z_wall", "portee_dispo", "p_touch",
     ])
     date_fields = {"wall_exp", "expiration_date"}
 
@@ -588,33 +664,95 @@ def main():
     wall_verdict    = aggregate_verdict(flow_sided)
     flow_scored     = build_flow_scored(flow_sided, wall_verdict)
 
-    # Fetch max pain for all tickers from optioncharts.io
-    print("[info] Fetching max pain from optioncharts.io...")
-    max_pain_session = get_max_pain_session()
-    max_pain_values = []
-    for idx, row in wall_verdict.iterrows():
-        mp = fetch_max_pain(row["ticker"], row["wall_exp"], max_pain_session)
-        max_pain_values.append(mp)
-        time.sleep(MAX_PAIN_PAUSE)
-    wall_verdict["max_pain"] = max_pain_values
+    # Phase 7 — Scoped Max Pain Scraping for Actionable Shortlist
+    targets = wall_verdict[wall_verdict["actionnable"]].copy()
+    max_pain_map = {}
+    if not targets.empty:
+        print(f"[info] Fetching max pain for {len(targets)} shortlisted tickers (of {len(wall_verdict)} total)...")
+        max_pain_session = get_max_pain_session()
+        for _, row in targets.iterrows():
+            max_pain_map[row["ticker"]] = fetch_max_pain(row["ticker"], row["wall_exp"], max_pain_session)
+            time.sleep(MAX_PAIN_PAUSE)
+    else:
+        print("[info] No actionable tickers shortlisted; skipping max pain scraping.")
 
-    restitution_cols = ["ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "spot", "max_pain", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque", "verdict", "conviction", "coherence"]
-    rename_map = {"wall_type": "Mur", "wall_strike": "Strike", "wall_dte": "DTE", "norm_dist_wall": "Dist EM", "spot": "Underlying Price", "max_pain": "Max Pain", "n_attaque": "N att", "n_defense": "N def", "flow_attaque": "Flux attaque", "flow_defense": "Flux defense", "ratio_ad": "Ratio", "part_attaque": "% att"}
+    wall_verdict["max_pain"] = wall_verdict["ticker"].map(max_pain_map)
+
+    # Expanded Wall_Verdict Columns for full diagnostic view
+    restitution_cols = [
+        "ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "portee_dispo", "z_wall", "p_touch",
+        "spot", "max_pain", "ratio_pilote", "canal_pilote", "ratio_gam", "ratio_dir",
+        "n_attaque", "n_defense", "n_flux_qualifie", "flow_attaque", "flow_defense", "flow_total_qualifie",
+        "ratio_ad", "ratio_ad_size", "verdict", "conviction", "alignement", "coherence", "actionnable"
+    ]
+    rename_map = {
+        "wall_type": "Mur",
+        "wall_strike": "Strike",
+        "wall_dte": "DTE",
+        "norm_dist_wall": "Dist EM",
+        "portee_dispo": "Portée Dispo",
+        "z_wall": "Z-Wall",
+        "p_touch": "P(Touch)",
+        "spot": "Underlying Price",
+        "max_pain": "Max Pain",
+        "ratio_pilote": "Ratio Pilote",
+        "canal_pilote": "Canal Pilote",
+        "ratio_gam": "Ratio Gamma",
+        "ratio_dir": "Ratio Directionnel",
+        "n_attaque": "N att",
+        "n_defense": "N def",
+        "n_flux_qualifie": "N Flux",
+        "flow_attaque": "Flux attaque",
+        "flow_defense": "Flux defense",
+        "flow_total_qualifie": "Flux Total",
+        "ratio_ad": "Ratio Dollar",
+        "ratio_ad_size": "Ratio Size",
+        "verdict": "Verdict",
+        "conviction": "Conviction",
+        "alignement": "Alignement",
+        "coherence": "Coherence",
+        "actionnable": "Actionnable",
+    }
 
     wall_verdict_filtered = wall_verdict[wall_verdict["verdict"] != "Donnees insuffisantes"].copy()
     wall_verdict_out = wall_verdict_filtered[restitution_cols].rename(columns=rename_map)
 
-    # Format output presentation floats to 2 decimal places and prices with $ symbol
+    # Format output presentation floats and prices
     wall_verdict_out["Strike"]            = wall_verdict_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Dist EM"]           = wall_verdict_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Portée Dispo"]      = wall_verdict_out["Portée Dispo"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Z-Wall"]            = wall_verdict_out["Z-Wall"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Underlying Price"]  = wall_verdict_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Max Pain"]          = wall_verdict_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio"]             = wall_verdict_out["Ratio"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["% att"]             = wall_verdict_out["% att"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["P(Touch)"]          = wall_verdict_out["P(Touch)"].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
+    wall_verdict_out["Ratio Pilote"]      = wall_verdict_out["Ratio Pilote"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Ratio Gamma"]       = wall_verdict_out["Ratio Gamma"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Ratio Directionnel"]= wall_verdict_out["Ratio Directionnel"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Ratio Dollar"]      = wall_verdict_out["Ratio Dollar"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Ratio Size"]        = wall_verdict_out["Ratio Size"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Flux attaque"]      = wall_verdict_out["Flux attaque"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
     wall_verdict_out["Flux defense"]      = wall_verdict_out["Flux defense"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Flux Total"]        = wall_verdict_out["Flux Total"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
 
-    flow_scored_cols = ["signal_id", "ticker", "ticker_name", "option_type", "strike", "expiration_date", "dte", "total_value_num", "total_size", "average_price", "bid_at_execution", "ask_at_execution", "trade_side", "position_ratio", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "dist_flux_mur_em", "poids_flux", "camp", "val_attaque", "val_defense", "ctr_attaque", "ctr_defense", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense"]
+    # Phase 6 — Shortlist_Actionable sheet (First Sheet)
+    shortlist_cols = ["ticker", "spot", "norm_dist_wall", "wall_type", "wall_strike", "wall_dte", "p_touch", "ratio_pilote", "conviction", "alignement", "max_pain"]
+    shortlist = wall_verdict[wall_verdict["actionnable"]].copy()
+    shortlist["scenario"] = np.where(shortlist["ratio_pilote"] >= 2.0, "RUPTURE", "MAINTIEN")
+    shortlist_rename = {
+        "spot": "Underlying Price", "norm_dist_wall": "Dist EM", "wall_type": "Mur",
+        "wall_strike": "Strike", "wall_dte": "DTE", "p_touch": "P(Touch)",
+        "ratio_pilote": "Ratio Pilote", "conviction": "Conviction",
+        "alignement": "Alignement", "max_pain": "Max Pain", "scenario": "Scenario"
+    }
+    shortlist_out = select_cols(shortlist, shortlist_cols + ["scenario"]).rename(columns=shortlist_rename)
+    shortlist_out["Strike"]            = shortlist_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    shortlist_out["Dist EM"]           = shortlist_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    shortlist_out["Underlying Price"]  = shortlist_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    shortlist_out["Max Pain"]          = shortlist_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    shortlist_out["P(Touch)"]          = shortlist_out["P(Touch)"].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
+    shortlist_out["Ratio Pilote"]      = shortlist_out["Ratio Pilote"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+
+    flow_scored_cols = ["signal_id", "ticker", "ticker_name", "option_type", "strike", "expiration_date", "dte", "total_value_num", "total_size", "average_price", "bid_at_execution", "ask_at_execution", "trade_side", "position_ratio", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "dist_flux_mur_em", "poids_flux", "camp", "val_attaque", "val_defense", "ctr_attaque", "ctr_defense", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense", "ratio_pilote", "canal_pilote", "p_touch", "alignement", "actionnable"]
     flow_scored_out  = select_cols(flow_scored, flow_scored_cols)
 
     output_path = OUTPUT_XLSX
@@ -626,13 +764,22 @@ def main():
             print(f"[warning] {OUTPUT_XLSX} is locked. Writing to {output_path} instead.")
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        shortlist_out.to_excel(writer, sheet_name="Shortlist_Actionable", index=False)
         wall_verdict_out.to_excel(writer, sheet_name="Wall_Verdict", index=False)
         flow_scored_out.to_excel(writer, sheet_name="Flow_Scored", index=False)
 
     apply_formatting(output_path, list(wall_verdict_out.columns), flow_scored_cols)
     print(f"[ok] Wrote {output_path}")
 
-    history_cols = ["ticker", "ticker_name", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque", "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank", "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie", "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain"]
+    # Phase 8 — History file schema
+    history_cols = [
+        "ticker", "ticker_name", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall",
+        "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque",
+        "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank",
+        "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie",
+        "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain",
+        "portee_dispo", "z_wall", "p_touch", "atteignable", "ratio_gam", "ratio_dir", "ratio_pilote", "canal_pilote", "alignement", "actionnable"
+    ]
     history_row = select_cols(wall_verdict, history_cols)
     history_row["signal_date"]   = date.today() - timedelta(days=1)
     history_row["date_inserted"] = date.today()
@@ -651,7 +798,7 @@ def main():
     history.to_csv(HISTORY_FILE, index=False)
     print(f"[ok] Appended {len(history_row)} row(s) to {HISTORY_FILE}")
 
-    return wall_verdict_out, flow_scored_out
+    return wall_verdict_out, flow_scored_out, shortlist_out
 
 
 if __name__ == "__main__":
