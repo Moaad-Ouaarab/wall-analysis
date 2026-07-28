@@ -3,7 +3,7 @@ __pycache__/
 .ipynb_checkpoints/
 optioncharts_downloads/
 optioncharts_etf_downloads/
-proc.sql
+proc*.sql
 proq2.sql
 .env
 market_cap_downloader.py

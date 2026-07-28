@@ -1,6 +1,6 @@
 """
-wall_analysis.py — Option Charts Wall & Flow Analysis Engine v4
-Synchronized with SAS PROC SQL reference implementation (proq2.sql v4).
+wall_analysis.py — Option Charts Wall & Flow Analysis Engine v5
+Synchronized with SAS PROC SQL reference implementation (proc_v5.sql).
 """
 
 import glob
@@ -48,6 +48,7 @@ WALL_RADIUS_EM      = 3
 SIDE_THRESHOLD      = 0.6
 DECAY_EM            = 2
 MIN_FLUX_VERDICT    = 3
+MIN_FLUX_GAMMA      = 8        # stricter sample threshold, gamma channel only
 EM_MULTIPLIER       = 5
 
 # v4 Parameter additions
@@ -494,25 +495,51 @@ def derive_trade_side_and_camp(df):
     df["canal"] = np.where(df["camp"].isin(["ATTAQUE", "DEFENSE"]),
                             np.where(df["same_type"], "GAMMA", "DIRECTIONNEL"), "")
 
-    df["poids_meca"] = np.where(USE_GAMMA_WEIGHT & df["gamma_shares"].notna(),
-                                 df["gamma_shares"] * df["poids_flux"],
-                                 df["total_value_num"] * df["poids_flux"])
+    # SAS: if gamma_shares is MISSING -> poids_meca stays MISSING (no fallback).
+    # When USE_GAMMA_WEIGHT=False the dollar weight is always used (SAS %else branch).
+    df["poids_meca"] = np.where(
+        df["gamma_shares"].notna(),
+        df["gamma_shares"] * df["poids_flux"],
+        np.where(USE_GAMMA_WEIGHT, np.nan, df["total_value_num"] * df["poids_flux"])
+    )
 
     is_gam = df["canal"] == "GAMMA"
     is_dir = df["canal"] == "DIRECTIONNEL"
 
-    df["gam_attaque"] = np.where(is_gam & is_att, df["poids_meca"], 0)
-    df["gam_defense"] = np.where(is_gam & is_def, df["poids_meca"], 0)
+    # Trades with missing poids_meca are excluded from the gamma channel entirely
+    # (zero contribution, zero count) — matching SAS's explicit missing-check.
+    gam_valid = is_gam & df["poids_meca"].notna()
+    df["gam_attaque"] = np.where(gam_valid & is_att, df["poids_meca"], 0)
+    df["gam_defense"] = np.where(gam_valid & is_def, df["poids_meca"], 0)
     df["dir_attaque"] = np.where(is_dir & is_att, df["val_attaque"], 0)
     df["dir_defense"] = np.where(is_dir & is_def, df["val_defense"], 0)
 
-    df["is_gam_att"] = is_gam & is_att
-    df["is_gam_def"] = is_gam & is_def
+    df["is_gam_att"] = gam_valid & is_att
+    df["is_gam_def"] = gam_valid & is_def
     df["is_dir_att"] = is_dir & is_att
     df["is_dir_def"] = is_dir & is_def
 
     df["at_wall_num"]     = df["at_wall"].astype(int)
     df["flow_au_mur_val"] = df["at_wall_num"] * df["total_value_num"]
+
+    # v5 — Dealer gamma signed exposure
+    # Rule: aggressor BUY -> dealer SHORT gamma -> gex_flux NEGATIVE (amplifies)
+    #       aggressor SELL -> dealer LONG gamma  -> gex_flux POSITIVE (dampens)
+    df["dealer_gamma"] = np.select(
+        [df["trade_side"] == "ACHAT", df["trade_side"] == "VENTE"],
+        ["SHORT", "LONG"], default=""
+    )
+    gex_sign = np.select(
+        [df["trade_side"] == "ACHAT", df["trade_side"] == "VENTE"],
+        [-1, 1], default=0
+    ).astype(float)
+    df["gex_flux"] = np.where(
+        df["dans_rayon"] & df["gamma_shares"].notna(),
+        gex_sign * df["gamma_shares"] * df["poids_flux"],
+        0.0
+    )
+    # Helper column: gex_flux restricted to same-type (mur) contracts
+    df["gex_flux_mur"] = np.where(df["same_type"], df["gex_flux"], 0.0)
 
     return df
 
@@ -525,6 +552,7 @@ def aggregate_verdict(flow_sided):
         ticker_name=("ticker_name", "first"), spot=("underlying_price", "first"),
         wall_type=("wall_type", "first"), wall_option_type=("wall_option_type", "first"),
         wall_strike=("wall_strike", "first"), wall_oi=("wall_oi", "first"), wall_dte=("wall_dte", "first"), wall_exp=("wall_exp", "first"),
+        wall_franchi=("wall_franchi", "first"),
         norm_dist_wall=("norm_dist_wall", "first"), wall_score=("wall_score", "first"), near_wall=("near_wall", "first"),
         portee_dispo=("portee_dispo", "first"), z_wall=("z_wall", "first"), p_touch=("p_touch", "first"), atteignable=("atteignable", "first"),
         expected_move_1d=("expected_move_1d", "first"), iv_rank=("iv_rank", "first"),
@@ -539,6 +567,12 @@ def aggregate_verdict(flow_sided):
         n_gam_att=("is_gam_att", "sum"), n_gam_def=("is_gam_def", "sum"),
         n_dir_att=("is_dir_att", "sum"), n_dir_def=("is_dir_def", "sum"),
         n_au_mur=("at_wall_num", "sum"), flow_au_mur=("flow_au_mur_val", "sum"),
+        # v5 GEX signed dealer gamma aggregates
+        gex_net=("gex_flux", "sum"),
+        gex_net_mur=("gex_flux_mur", "sum"),
+        gex_brut=("gex_flux", lambda s: s.abs().sum()),
+        n_dlr_long=("dealer_gamma", lambda s: (s == "LONG").sum()),
+        n_dlr_short=("dealer_gamma", lambda s: (s == "SHORT").sum()),
     )
 
     agg["ratio_ad"] = np.where(agg["flow_defense"] > 0, agg["flow_attaque"] / agg["flow_defense"], np.where(agg["flow_attaque"] > 0, 99, np.nan))
@@ -553,8 +587,23 @@ def aggregate_verdict(flow_sided):
 
     n_gam_qualifie = agg["n_gam_att"] + agg["n_gam_def"]
     n_dir_qualifie = agg["n_dir_att"] + agg["n_dir_def"]
+    agg["n_gam_qualifie"] = n_gam_qualifie
+    agg["n_dir_qualifie"] = n_dir_qualifie
 
-    use_gamma = (BASE_VERDICT == "GAMMA") & (n_gam_qualifie >= MIN_FLUX_VERDICT) & agg["ratio_gam"].notna()
+    # v5 — GEX ratio and regime_gamma (bounded in [-1, 1] or NaN)
+    agg["gex_ratio"] = np.where(agg["gex_brut"] > 0, agg["gex_net"] / agg["gex_brut"], np.nan)
+
+    cond_regime = [
+        agg["gex_ratio"].isna() | (agg["n_flux_qualifie"] < MIN_FLUX_VERDICT),
+        agg["gex_ratio"] >= 0.30,
+        agg["gex_ratio"] >= 0.10,
+        agg["gex_ratio"] > -0.10,
+        agg["gex_ratio"] > -0.30,
+    ]
+    agg["regime_gamma"] = np.select(cond_regime, ["ND", "LONG_FORT", "LONG", "NEUTRE", "SHORT"], default="SHORT_FORT")
+
+    # v5 — Raise gamma-channel trust threshold to MIN_FLUX_GAMMA (stricter than MIN_FLUX_VERDICT)
+    use_gamma = (BASE_VERDICT == "GAMMA") & (n_gam_qualifie >= MIN_FLUX_GAMMA) & agg["ratio_gam"].notna()
     agg["ratio_pilote"] = np.where(use_gamma, agg["ratio_gam"], agg["ratio_ad"])
     agg["canal_pilote"] = np.where(use_gamma, "GAMMA", "DOLLAR")
 
@@ -563,6 +612,19 @@ def aggregate_verdict(flow_sided):
     choices_pw = ["Donnees insuffisantes", "Support menace", "Support fragile", "Equilibre", "Support tenu", "Support solide"]
 
     agg["verdict"] = np.where(agg["wall_type"] == "CALL_WALL", np.select(cond_v, choices_cw, default="Aucun flux qualifie"), np.select(cond_v, choices_pw, default="Aucun flux qualifie"))
+
+    # v5 — Wall regime and scenario (wall_franchi-aware)
+    agg["wall_regime"] = np.where(agg["wall_franchi"], "FRANCHI", "NORMAL")
+
+    cond_scenario = [
+        (~agg["wall_franchi"]) & (agg["ratio_pilote"] >= 2.0),
+        (~agg["wall_franchi"]) & (agg["ratio_pilote"] <= 0.5),
+        (agg["wall_franchi"])  & (agg["ratio_pilote"] <= 0.5),
+        (agg["wall_franchi"])  & (agg["ratio_pilote"] >= 2.0),
+    ]
+    # RETOUR_REJET = crossed wall but pressure favors returning/rejecting
+    # ELOIGNEMENT  = crossed wall and pressure favors moving further away
+    agg["scenario"] = np.select(cond_scenario, ["RUPTURE", "MAINTIEN", "RETOUR_REJET", "ELOIGNEMENT"], default="")
 
     agg["score_conviction"] = 0
     agg.loc[agg["n_flux_qualifie"] >= 20, "score_conviction"] += 40
@@ -590,11 +652,12 @@ def aggregate_verdict(flow_sided):
                   ((agg["ratio_gam"] >= 1) & (agg["ratio_dir"] >= 1)) | ((agg["ratio_gam"] < 1) & (agg["ratio_dir"] < 1))]
     agg["alignement"] = np.select(cond_align, ["ND", "ALIGNE"], default="OPPOSE")
 
+    # v5 — actionnable keys off scenario != "" instead of raw ratio threshold
     agg["actionnable"] = (
         (agg["p_touch"] >= P_TOUCH_MIN)
         & (agg["flow_total_qualifie"] >= ACTIONABLE_MIN_FLOW)
         & (agg["n_flux_qualifie"] >= MIN_FLUX_VERDICT)
-        & ((agg["ratio_pilote"] >= 2.0) | (agg["ratio_pilote"] <= 0.5))
+        & (agg["scenario"] != "")
     )
 
     return agg.sort_values(["actionnable", "score_conviction", "z_wall"], ascending=[False, False, True]).reset_index(drop=True)
@@ -602,9 +665,13 @@ def aggregate_verdict(flow_sided):
 
 # Module 5bis.4: Joins aggregate ticker verdict metrics back onto individual flow signals.
 def build_flow_scored(flow_sided, wall_verdict):
-    v = wall_verdict[["ticker", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "flow_attaque", "flow_defense", "ratio_pilote", "canal_pilote", "p_touch", "alignement", "actionnable"]].rename(
-        columns={"flow_attaque": "tk_flow_attaque", "flow_defense": "tk_flow_defense"}
-    )
+    v = wall_verdict[[
+        "ticker", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque",
+        "n_flux_qualifie", "flow_attaque", "flow_defense", "ratio_pilote", "canal_pilote",
+        "p_touch", "alignement", "actionnable",
+        # v5 new fields
+        "scenario", "wall_regime", "regime_gamma", "gex_ratio", "n_gam_qualifie",
+    ]].rename(columns={"flow_attaque": "tk_flow_attaque", "flow_defense": "tk_flow_defense"})
     return flow_sided.merge(v, on="ticker", how="left")
 
 
@@ -678,12 +745,13 @@ def main():
 
     wall_verdict["max_pain"] = wall_verdict["ticker"].map(max_pain_map)
 
-    # Expanded Wall_Verdict Columns for full diagnostic view
+    # Expanded Wall_Verdict Columns for full diagnostic view (v5: +Regime, +N gamma, +GEX net, +Gamma dealer, +Scenario)
     restitution_cols = [
         "ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "portee_dispo", "z_wall", "p_touch",
         "spot", "max_pain", "ratio_pilote", "canal_pilote", "ratio_gam", "ratio_dir",
         "n_attaque", "n_defense", "n_flux_qualifie", "flow_attaque", "flow_defense", "flow_total_qualifie",
-        "ratio_ad", "ratio_ad_size", "verdict", "conviction", "alignement", "coherence", "actionnable"
+        "ratio_ad", "ratio_ad_size", "verdict", "conviction", "alignement", "coherence",
+        "wall_regime", "n_gam_qualifie", "gex_ratio", "regime_gamma", "scenario", "actionnable"
     ]
     rename_map = {
         "wall_type": "Mur",
@@ -711,6 +779,11 @@ def main():
         "conviction": "Conviction",
         "alignement": "Alignement",
         "coherence": "Coherence",
+        "wall_regime": "Regime",
+        "n_gam_qualifie": "N gamma",
+        "gex_ratio": "GEX net",
+        "regime_gamma": "Gamma dealer",
+        "scenario": "Scenario",
         "actionnable": "Actionnable",
     }
 
@@ -733,18 +806,24 @@ def main():
     wall_verdict_out["Flux attaque"]      = wall_verdict_out["Flux attaque"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
     wall_verdict_out["Flux defense"]      = wall_verdict_out["Flux defense"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
     wall_verdict_out["Flux Total"]        = wall_verdict_out["Flux Total"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
+    wall_verdict_out["GEX net"]           = wall_verdict_out["GEX net"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
 
     # Phase 6 — Shortlist_Actionable sheet (First Sheet)
-    shortlist_cols = ["ticker", "spot", "norm_dist_wall", "wall_type", "wall_strike", "wall_dte", "p_touch", "ratio_pilote", "conviction", "alignement", "max_pain"]
+    # v5: scenario comes from agg (wall_franchi-aware), not recomputed inline
+    shortlist_cols = [
+        "ticker", "spot", "norm_dist_wall", "wall_type", "wall_strike", "wall_dte",
+        "p_touch", "ratio_pilote", "conviction", "alignement", "max_pain",
+        "scenario", "wall_regime", "regime_gamma"
+    ]
     shortlist = wall_verdict[wall_verdict["actionnable"]].copy()
-    shortlist["scenario"] = np.where(shortlist["ratio_pilote"] >= 2.0, "RUPTURE", "MAINTIEN")
     shortlist_rename = {
         "spot": "Underlying Price", "norm_dist_wall": "Dist EM", "wall_type": "Mur",
         "wall_strike": "Strike", "wall_dte": "DTE", "p_touch": "P(Touch)",
         "ratio_pilote": "Ratio Pilote", "conviction": "Conviction",
-        "alignement": "Alignement", "max_pain": "Max Pain", "scenario": "Scenario"
+        "alignement": "Alignement", "max_pain": "Max Pain",
+        "scenario": "Scenario", "wall_regime": "Regime", "regime_gamma": "Gamma dealer"
     }
-    shortlist_out = select_cols(shortlist, shortlist_cols + ["scenario"]).rename(columns=shortlist_rename)
+    shortlist_out = select_cols(shortlist, shortlist_cols).rename(columns=shortlist_rename)
     shortlist_out["Strike"]            = shortlist_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     shortlist_out["Dist EM"]           = shortlist_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     shortlist_out["Underlying Price"]  = shortlist_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
@@ -771,14 +850,17 @@ def main():
     apply_formatting(output_path, list(wall_verdict_out.columns), flow_scored_cols)
     print(f"[ok] Wrote {output_path}")
 
-    # Phase 8 — History file schema
+    # Phase 8 — History file schema (v5 columns appended; past rows will show NaN for these)
     history_cols = [
         "ticker", "ticker_name", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall",
         "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque",
         "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank",
         "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie",
         "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain",
-        "portee_dispo", "z_wall", "p_touch", "atteignable", "ratio_gam", "ratio_dir", "ratio_pilote", "canal_pilote", "alignement", "actionnable"
+        "portee_dispo", "z_wall", "p_touch", "atteignable", "ratio_gam", "ratio_dir", "ratio_pilote", "canal_pilote", "alignement", "actionnable",
+        # v5 new history columns
+        "wall_franchi", "gex_net", "gex_net_mur", "gex_brut", "n_dlr_long", "n_dlr_short",
+        "gex_ratio", "regime_gamma", "wall_regime", "scenario", "n_gam_qualifie",
     ]
     history_row = select_cols(wall_verdict, history_cols)
     history_row["signal_date"]   = date.today() - timedelta(days=1)
