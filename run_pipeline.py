@@ -172,18 +172,19 @@ def main():
 
     try:
         # ----------------------------------------------------------------
-        # Étape 1 — Téléchargement des CSV (non transactionnel par nature)
+        # Étape 1 — Téléchargement des CSV
         # ----------------------------------------------------------------
         if not args.skip_download:
             _banner(1, "Téléchargement des données OptionCharts (Stock & ETF)")
-            # Downloads are network-dependent; we log failures but they are
-            # NOT included in the transactional guarantee (data may be stale
-            # but the pipeline can still run with what's on disk).
-            try:
-                _run("Téléchargement Actions", [PYTHON_EXE, "optioncharts_downloader.py"], cwd=cwd)
-            except RuntimeError as e:
-                print(f"[Avertissement] {e}", file=sys.stderr)
-                print("[Avertissement] Téléchargement Actions échoué — poursuite avec les CSV existants.", file=sys.stderr)
+            # Téléchargement Actions : TRANSACTIONNEL. wall_analysis.py ne doit
+            # jamais tourner silencieusement sur des CSV actions perimes — un
+            # echec ici doit annuler tout le run, pas se degrader en poursuite
+            # sur les donnees existantes.
+            _run("Téléchargement Actions", [PYTHON_EXE, "optioncharts_downloader.py"], cwd=cwd)
+
+            # Téléchargement ETF : non transactionnel par nature. macro_sentiment_summary.py
+            # degrade deja proprement bloc par bloc quand une table d'entree manque
+            # (# table absente), donc on log et on poursuit avec les CSV existants.
             try:
                 _run("Téléchargement ETF", [PYTHON_EXE, "optioncharts_etf_downloader.py"], cwd=cwd)
             except RuntimeError as e:

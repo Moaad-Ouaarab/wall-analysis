@@ -29,7 +29,9 @@ TRENDING_ENDPOINTS = [
 
 
 def main():
-    client.run(DOWNLOAD_DIR, TRENDING_ENDPOINTS, DEBUG_LOGIN_HTML)
+    # strict=True : un echec de telechargement doit annuler tout le pipeline
+    # plutot que laisser wall_analysis.py tourner sur des CSV perimes.
+    client.run(DOWNLOAD_DIR, TRENDING_ENDPOINTS, DEBUG_LOGIN_HTML, strict=True)
 
 
 if __name__ == "__main__":

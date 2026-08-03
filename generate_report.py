@@ -14,7 +14,7 @@ header row. Separator ';', decimal '.'. See parse_multiblock_csv().
 
 Output:
   - decision.md   : structured 6-section Markdown report produced by the LLM
-  - decision.pdf  : A4 landscape PDF rendered from decision.md (via reportlab),
+  - decision.pdf  : A4 portrait PDF rendered from decision.md (via reportlab),
                     laid out after the reference document analyse_murs_options.pdf
 
 The six sections are mandatory. A report missing one fails the run instead of
@@ -29,7 +29,7 @@ import sys
 import time
 import argparse
 import unicodedata
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -236,12 +236,18 @@ wall_dte, norm_dist_wall, p_touch, ratio_pilote, canal_pilote, scenario, regime_
 Filtres de fiabilité à appliquer AVANT toute recommandation :
 1. p_touch < 0.60 → ticker hors jeu. Mentionner en une ligne dans les exclusions.
 2. regime_gamma = NEUTRE ou ND → pas de position (aucune force identifiable).
-3. Contradiction ratio/gamma : ratio ≥ 2.0 avec gamma LONG, ou ratio ≤ 0.5 avec gamma SHORT → signal illisible.
-   Si canal_pilote = DOLLAR : lire la direction sur regime_gamma SEULEMENT, jamais sur le ratio.
+3. Contradiction ratio/gamma : ratio ≥ 2.0 avec gamma LONG, ou ratio ≤ 0.5 avec gamma SHORT
+   → EXCLUSION, sans exception. Le canal (GAMMA ou DOLLAR) n'entre PAS dans cette règle et ne
+   constitue jamais un repli.
 4. Ratio extrême (≥ 8 ou = 99) : avertir que le ratio peut reposer sur 1-2 gros trades.
 5. flow_total_qualifie < 2 000 000 → signal non crédible. (Sauf si la table est déjà pré-filtrée.)
 6. Si p_touch absent mais norm_dist_wall et wall_dte présents → reconstruire :
    p_touch = 2 × Φ(−z), z = norm_dist_wall / √(0.6904 × wall_dte)
+
+Lecture des tickers retenus :
+Sur un ticker retenu (donc sans contradiction au filtre 3), si canal_pilote = DOLLAR : lire la
+direction sur regime_gamma, jamais sur le ratio. Le ratio dollar mélange deux conventions
+inversées.
 
 Contrôle de cohérence :
 - Reconstruire le mouvement journalier implicite : expected_move_1d = |spot − wall_strike| / norm_dist_wall
@@ -308,12 +314,18 @@ bornes DTE sur une seconde ligne, séparées par <br/> (ex : `COURT<br/>0-5 jour
 Colonnes QQQ et SPY : la direction lue, suivie du gex_ratio entre parenthèses
 (ex : `bearish (gex -0.22)`). Colonne Gamma dealer indice : `Long`, `Short`, `Neutre` ou
 `Divergent`. Colonne Sentiment : `Marché ancré`, `Instable`, `Neutre` ou `Inexploitable`.
-Puis 2 à 3 paragraphes courts : lecture d'ensemble, divergences éventuelles entre indices,
-sensibilité à l'horizon (un mur proche d'une borne de bucket change de contexte).
+Puis UN SEUL paragraphe court (3 phrases maximum) : lecture d'ensemble, divergence éventuelle
+entre indices si elle existe, sensibilité à l'horizon si pertinente (un mur proche d'une borne
+de bucket change de contexte). Pas un paragraphe par thème — tout tient en 3 phrases.
 
 ## 2. Tableau de décision
 Tableau Markdown, exactement ces en-têtes :
 Ticker | Cas | Position (terme technique) | Sens | Taille | Point d'attention
+Colonne Position (terme technique) — LA COLONNE LA PLUS IMPORTANTE DU RAPPORT : ne jamais se
+limiter au nom de la stratégie. Donner la position exacte et actionnable en 1 à 3 phrases
+claires (jamais un paragraphe) : nom de la stratégie, strikes précis, échéance (DTE ou date),
+et sens d'entrée. Ex : « Bull put spread : vendre le put 450 (mur), acheter le put 440,
+échéance ~21 DTE. Entrée au marché, taille pleine. »
 Les tickers écartés figurent avec « Aucune » en Position, « — » en Cas/Sens/Taille, et la
 raison en un mot en Point d'attention. Colonne Sens : `Haussier`, `Baissier`,
 `Haussier borné`, `Baissier borné` ou `—`.
@@ -324,11 +336,12 @@ de tickers analysés, et le fait marquant du run.
 Une sous-section par position retenue, titrée en '### ' selon ce format exact :
 `### TICKER — Cas N : REGIME · TYPE_MUR · gamma XXX`
 Corps en paragraphes rédigés (pas de liste à puces), incluant dans cet ordre :
-la lecture du signal (pourquoi ce cas, chiffres à l'appui), la position concrète avec les
-strikes et l'échéance, puis les quatre intitulés suivants EN GRAS dans le fil du texte,
-jamais en sous-titres : **Modulation :**, **Trajet adverse :**, **Parade :**,
-**Invalidation :**. L'invalidation est structurelle (regime_gamma qui bascule, wall_oi qui
-s'érode) — JAMAIS un niveau de prix.
+la lecture du signal (pourquoi ce cas, chiffres à l'appui — 1 à 2 phrases maximum), la
+position concrète avec les strikes et l'échéance (1 phrase), puis les quatre intitulés
+suivants EN GRAS dans le fil du texte, jamais en sous-titres : **Modulation :**,
+**Trajet adverse :**, **Parade :**, **Invalidation :**. Chacun de ces quatre éléments tient
+en UNE phrase, dense et directe — jamais un développement. L'invalidation est structurelle
+(regime_gamma qui bascule, wall_oi qui s'érode) — JAMAIS un niveau de prix.
 Si aucune position n'est retenue, écrire un paragraphe l'expliquant.
 
 ## 4. Exclusions qui méritent un regard
@@ -417,9 +430,12 @@ def validate_sections(md_text):
 
 # Budget de sortie par fournisseur. Le rapport en 6 sections est long : il lui
 # faut de la marge, sinon validate_sections le rejette comme tronque.
+# Sur Anthropic, le thinking adaptatif est actif par defaut (Opus 5, Sonnet 5,
+# Opus 4.8/4.7) et partage ce budget avec la reponse : trop juste, le modele peut
+# consommer tout max_tokens en reflexion et ne produire aucun bloc texte.
 # Groq (palier gratuit) compte input + max_tokens dans sa limite de 12 000 TPM,
 # d'ou un plafond plus bas ; surchargeable par LLM_MAX_TOKENS.
-DEFAULT_MAX_TOKENS = {"anthropic": 16000, "groq": 4096}
+DEFAULT_MAX_TOKENS = {"anthropic": 24000, "groq": 4096}
 
 
 def _resolve_max_tokens(provider):
@@ -436,22 +452,35 @@ def _call_anthropic(api_key, system_text, user_text):
     model = os.environ.get("CLAUDE_MODEL", "claude-opus-5")
     # temperature / top_p / top_k sont rejetes (400) sur Opus 5, Opus 4.7/4.8 et
     # Sonnet 5 : le style se pilote par le system prompt, plus par sampling.
+    # effort="medium" borne la reflexion (thinking adaptatif actif par defaut sur
+    # ces modeles) pour laisser assez de max_tokens au rapport lui-meme.
+    # Stream (au lieu de create) : requis par le SDK au-dela de ~16k max_tokens
+    # et necessaire pour recuperer un message complet malgre la duree de reflexion.
     for attempt in range(2):
         try:
-            resp = client.messages.create(
+            with client.messages.stream(
                 model=model,
                 max_tokens=_resolve_max_tokens("anthropic"),
                 system=system_text,
+                output_config={"effort": "medium"},
                 messages=[{"role": "user", "content": user_text}],
-            )
-            return "".join(b.text for b in resp.content if b.type == "text"), resp.usage
+            ) as stream:
+                resp = stream.get_final_message()
+            texte = "".join(b.text for b in resp.content if b.type == "text")
+            if not texte:
+                print(
+                    f"[Avertissement] Reponse Anthropic sans bloc texte "
+                    f"(stop_reason={resp.stop_reason}, usage={resp.usage}).",
+                    file=sys.stderr,
+                )
+            return texte, resp.usage, model
         except (anthropic.APIError, anthropic.RateLimitError, anthropic.APIConnectionError) as e:
             if attempt == 0:
                 print(f"[Avertissement] Erreur Anthropic ({e}). Retry dans 2s...", file=sys.stderr)
                 time.sleep(2)
             else:
                 raise
-    return None, None
+    return None, None, model
 
 
 def _call_groq(api_key, system_text, user_text):
@@ -470,14 +499,14 @@ def _call_groq(api_key, system_text, user_text):
                 max_tokens=_resolve_max_tokens("groq"),
                 temperature=0.2,
             )
-            return resp.choices[0].message.content, resp.usage
+            return resp.choices[0].message.content, resp.usage, model
         except Exception as e:
             if attempt == 0:
                 print(f"[Avertissement] Erreur Groq ({e}). Retry dans 2s...", file=sys.stderr)
                 time.sleep(2)
             else:
                 raise
-    return None, None
+    return None, None, model
 
 
 def _call_api(provider, api_key, system_text, user_text):
@@ -521,6 +550,17 @@ BORD    = "#B8C4D8"
 
 TABLE_ROW = re.compile(r"^\s*\|")
 TABLE_SEP = re.compile(r"^\s*\|[\s:|-]+\|?\s*$")
+
+# Columns holding prose (sentences) rather than a word/number get extra width;
+# the rest (Ticker, Cas, Sens, Taille, Horizon, gex chips...) stay narrow.
+WIDE_COLUMNS = {
+    "effet sur les positions du jour",
+    "position (terme technique)",
+    "point d'attention",
+    "lecture",
+}
+WIDE_COL_WEIGHT = 2.2
+NARROW_COL_WEIGHT = 1.0
 
 
 def md_inline(text):
@@ -579,10 +619,11 @@ def group_blocks(body):
     return chunks
 
 
-def render_pdf(md_text, output_path, date_str=None, subtitle=None):
-    """Render the LLM's 6-section Markdown into the reference A4-landscape layout."""
+def render_pdf(md_text, output_path, date_str=None, subtitle=None, model_name=None,
+                run_timestamp=None):
+    """Render the LLM's 6-section Markdown into the reference A4-portrait layout."""
     try:
-        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib.pagesizes import A4
         from reportlab.lib import colors
         from reportlab.platypus import (
             SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, HRFlowable,
@@ -596,9 +637,11 @@ def render_pdf(md_text, output_path, date_str=None, subtitle=None):
 
     C = colors.HexColor
     date_str = date_str or date.today().strftime("%d/%m/%Y")
+    run_timestamp = run_timestamp or datetime.now().strftime("%d/%m/%Y %H:%M")
+    model_name = model_name or "?"
 
     class NumberedCanvas(rl_canvas.Canvas):
-        """Running header on every page plus 'Page n sur N' in the footer."""
+        """Running header on every page (execution time + model) plus 'Page n sur N' footer."""
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -610,16 +653,16 @@ def render_pdf(md_text, output_path, date_str=None, subtitle=None):
 
         def save(self):
             total = len(self._pages)
-            width = landscape(A4)[0]
+            width, height = A4
             for state in self._pages:
                 self.__dict__.update(state)
                 self.setFont("Helvetica", 8)
                 self.setFillColor(C(NAVY))
-                self.drawString(25, landscape(A4)[1] - 18,
+                self.drawString(25, height - 18,
                                 "Analyse des murs d'options - OPTIONCHART v5")
                 self.setFillColor(colors.grey)
-                self.drawRightString(width - 25, landscape(A4)[1] - 18,
-                                     f"Page {self._pageNumber}")
+                self.drawRightString(width - 25, height - 18,
+                                     f"Généré le {run_timestamp} - Modèle d'analyse: {model_name}")
                 self.drawRightString(
                     width - 25, 15,
                     f"Page {self._pageNumber} sur {total} - Rapport de Décision OptionCharts",
@@ -632,6 +675,8 @@ def render_pdf(md_text, output_path, date_str=None, subtitle=None):
                              textColor=C(NAVY), spaceAfter=2)
     sub_s   = ParagraphStyle("S", parent=styles["Normal"], fontSize=8.5,
                              textColor=colors.grey, spaceAfter=6)
+    meta_s  = ParagraphStyle("M", parent=styles["Normal"], fontSize=8,
+                             textColor=C(NAVY), spaceAfter=8)
     h2_s    = ParagraphStyle("H2", parent=styles["Heading2"], fontSize=12,
                              textColor=C(BLEU), spaceBefore=10, spaceAfter=4)
     h3_s    = ParagraphStyle("H3", parent=styles["Heading3"], fontSize=10,
@@ -647,15 +692,16 @@ def render_pdf(md_text, output_path, date_str=None, subtitle=None):
     enc_b   = ParagraphStyle("EB", parent=cell_s, fontSize=8.5, leading=11.5)
 
     doc = SimpleDocTemplate(
-        output_path, pagesize=landscape(A4),
+        output_path, pagesize=A4,
         leftMargin=25, rightMargin=25, topMargin=32, bottomMargin=35,
     )
-    page_w = landscape(A4)[0] - 50
+    page_w = A4[0] - 50
 
     story = [
         Paragraph("Analyse des murs d'options — décision du jour", title_s),
         Paragraph(subtitle or f"Pipeline OPTIONCHART v5 · décision sur les murs actions, "
                               f"modulée par le sentiment ETF · {date_str}", sub_s),
+        Paragraph(f"Généré le {run_timestamp} · Modèle : {model_name}", meta_s),
         HRFlowable(width="100%", thickness=1.5, color=C(BLEU), spaceAfter=8),
     ]
 
@@ -682,6 +728,8 @@ def render_pdf(md_text, output_path, date_str=None, subtitle=None):
 
         idx_sens = next((i for i, h in enumerate(headers_folded) if h == "sens"), None)
         idx_pos = next((i for i, h in enumerate(headers_folded) if "position" in h), None)
+        weights = [WIDE_COL_WEIGHT if h in WIDE_COLUMNS else NARROW_COL_WEIGHT for h in headers_folded]
+        col_widths = [page_w * w / sum(weights) for w in weights]
 
         data, retained = [], []
         for r_i, row in enumerate(rows):
@@ -698,7 +746,7 @@ def render_pdf(md_text, output_path, date_str=None, subtitle=None):
                 value = strip_accents(row[idx_pos]).strip()
                 retained.append(bool(value) and "aucune" not in value and value != "-")
 
-        table = Table(data, colWidths=[page_w / n_cols] * n_cols, repeatRows=1)
+        table = Table(data, colWidths=col_widths, repeatRows=1)
         style = [
             ("BACKGROUND", (0, 0), (-1, 0), C(NAVY)),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -861,9 +909,11 @@ def main():
 
     user_text = build_user_prompt(shortlist_df.to_markdown(index=False), macro_md, date_str)
 
+    run_timestamp = datetime.now().strftime("%d/%m/%Y %H:%M")
+
     print("[info] Appel LLM en cours...")
     try:
-        texte, usage = _call_api(provider, api_key, SYSTEM_PROMPT, user_text)
+        texte, usage, model_name = _call_api(provider, api_key, SYSTEM_PROMPT, user_text)
     except Exception as e:
         print(f"[Erreur] Échec de l'appel API ({provider}) : {e}", file=sys.stderr)
         sys.exit(1)
@@ -894,7 +944,8 @@ def main():
     subtitle = (f"Pipeline OPTIONCHART v5 · décision sur les murs actions, modulée par le "
                 f"sentiment ETF · {len(shortlist_df)} tickers analysés, "
                 f"{n_retained} position(s) retenue(s) · {date_str}")
-    render_pdf(texte, f"{args.out}.pdf", date_str=date_str, subtitle=subtitle)
+    render_pdf(texte, f"{args.out}.pdf", date_str=date_str, subtitle=subtitle,
+               model_name=model_name, run_timestamp=run_timestamp)
 
 
 def _count_retained(md_text):

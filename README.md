@@ -14,9 +14,12 @@ macro_sentiment_summary.py     ETF sentiment             → outputs/macro_senti
 wall_analysis.py               single-stock walls        → outputs/wall_analysis_output.xlsx
 generate_report.py             LLM decision report       → outputs/decision.{md,pdf}
 market_cap_downloader.py       (optional) refreshes market_cap.csv
+run_production.py              production entry point — retry + Telegram notification wrapper
+telegram_notifier.py           Telegram delivery: success → group, failure → private chat
 
 tests/                         all test suites — see Tests below
 outputs/                       every generated artifact  (gitignored except *_history.csv)
+deploy/                        systemd units + DEPLOY.md — unattended VM deployment
 archive/                       superseded code + artifacts, frozen — see archive/README.md
 ```
 
@@ -30,6 +33,15 @@ as a subprocess of `run_pipeline.py`. Inputs stay at the root
 **What is versioned.** `outputs/` is gitignored *except* the cumulative history
 files (`wall_history.csv`, `macro_sentiment_history.csv`): those are the
 day-over-day validation record and are not reproducible from a re-run.
+
+## Production Deployment
+
+For an unattended deployment on a Linux VM — systemd timers running the
+pipeline twice daily, with results delivered to a Telegram group and failure
+alerts sent privately — see `deploy/DEPLOY.md`. `run_production.py` is the
+service entry point: it wraps `run_pipeline.py` with a 3-attempt retry policy
+and owns all Telegram notification; `run_pipeline.py` itself stays
+Telegram-agnostic and single-attempt, exactly as when run by hand.
 
 ## Setup
 

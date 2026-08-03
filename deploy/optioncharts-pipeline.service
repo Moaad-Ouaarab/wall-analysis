@@ -1,0 +1,13 @@
+[Unit]
+Description=OptionCharts Watchers pipeline (download, analysis, LLM report, Telegram delivery)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=wall-analysis
+Group=wall-analysis
+WorkingDirectory=/opt/wall-analysis
+ExecStart=/opt/wall-analysis/.venv/bin/python run_production.py
+# Covers up to 3 attempts (~10 min run + 5 min wait each, worst case) plus margin.
+TimeoutStartSec=3300

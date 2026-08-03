@@ -4,6 +4,7 @@ __pycache__/
 .ipynb_checkpoints/
 ~$*
 .env
+.vscode/
 
 # --- Entrees telechargees (regenerees a chaque run) ------------------------
 optioncharts_downloads/

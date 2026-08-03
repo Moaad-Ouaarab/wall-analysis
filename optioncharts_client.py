@@ -31,10 +31,34 @@ LOGIN_PAGE_URL = f"{BASE_URL}/users/sign_in"
 PAUSE_BETWEEN_DOWNLOADS = 0.5
 USER_AGENT = "Mozilla/5.0 (compatible; OptionChartsDownloader/1.0)"
 
+RETRY_WAITS_S = (1, 2)  # attente apres la 1ere puis la 2eme tentative echouee ; la 3eme leve.
+
+
+def _request_with_retry(method, url, **kwargs):
+    """
+    Executer method(url, **kwargs) avec retry sur erreur reseau transitoire.
+
+    3 tentatives au total, backoff 1s puis 2s entre elles. Ne rattrape que
+    requests.RequestException (timeout, connexion coupee, 5xx via
+    raise_for_status) — les erreurs de validation locales (contenu vide, etc.)
+    ne sont pas des erreurs reseau et ne beneficient pas d'un retry.
+    """
+    attempts = len(RETRY_WAITS_S) + 1
+    for attempt in range(attempts):
+        try:
+            return method(url, **kwargs)
+        except requests.RequestException as e:
+            if attempt == attempts - 1:
+                raise
+            wait = RETRY_WAITS_S[attempt]
+            print(f"[retry] {url} : {e} — nouvelle tentative dans {wait}s "
+                  f"({attempt + 1}/{attempts})...")
+            time.sleep(wait)
+
 
 def get_authenticity_token(session):
     """Extraire le jeton CSRF de la page de connexion."""
-    resp = session.get(LOGIN_PAGE_URL, timeout=15)
+    resp = _request_with_retry(session.get, LOGIN_PAGE_URL, timeout=15)
     resp.raise_for_status()
     match = re.search(r'name="authenticity_token"\s+value="([^"]+)"', resp.text)
     if not match:
@@ -63,7 +87,7 @@ def login(session, debug_html_name):
         "user[remember_me]": "0",
         "commit": "Sign in",
     }
-    resp = session.post(LOGIN_PAGE_URL, data=payload, timeout=15, allow_redirects=True)
+    resp = _request_with_retry(session.post, LOGIN_PAGE_URL, data=payload, timeout=15, allow_redirects=True)
     resp.raise_for_status()
 
     looks_logged_in = (
@@ -111,7 +135,7 @@ def download_all(session, download_dir, endpoints):
     for endpoint, filename in endpoints:
         url = f"{BASE_URL}{endpoint}"
         try:
-            resp = session.get(url, timeout=20)
+            resp = _request_with_retry(session.get, url, timeout=20)
             resp.raise_for_status()
             if not resp.content or len(resp.content) < 10:
                 raise ValueError("Response was empty or suspiciously small")
@@ -132,8 +156,17 @@ def download_all(session, download_dir, endpoints):
     return results
 
 
-def run(download_dir, endpoints, debug_html_name):
-    """Sequence complete : session, login, telechargements, resume."""
+def run(download_dir, endpoints, debug_html_name, strict=False):
+    """
+    Sequence complete : session, login, telechargements, resume.
+
+    `strict=True` leve une RuntimeError si au moins un endpoint a echoue apres
+    retry, au lieu de se contenter du resume imprime. Utilise par le
+    downloader actions : wall_analysis.py ne doit jamais tourner
+    silencieusement sur des CSV perimes ou manquants. Le downloader ETF garde
+    strict=False, macro_sentiment_summary.py degradant deja proprement bloc
+    par bloc quand une table d'entree manque.
+    """
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Referer": BASE_URL})
 
@@ -143,4 +176,10 @@ def run(download_dir, endpoints, debug_html_name):
     print("\n=== Summary ===")
     print(f"Downloaded ({len(results['success'])}): {results['success']}")
     print(f"Failed ({len(results['failed'])}): {results['failed']}")
+
+    if strict and results["failed"]:
+        raise RuntimeError(
+            f"{len(results['failed'])} téléchargement(s) échoué(s) après retry : {results['failed']}"
+        )
+
     return results
