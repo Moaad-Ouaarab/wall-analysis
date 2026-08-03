@@ -1,148 +1,908 @@
+"""
+generate_report.py
+==================
+LLM-driven decision engine for the OptionCharts Watchers pipeline.
+
+Inputs (2 files):
+  - shortlist_actionable.csv     : single-stock wall analysis (from wall_analysis.py)
+  - macro_sentiment_summary.csv  : SPY/QQQ macro sentiment, MULTI-BLOCK CSV
+                                   (from macro_sentiment_summary.py)
+
+The macro file is not a flat table: a '#' comment header (the reading key for
+the LLM) followed by five blocks delimited by [BLOC_X_NAME], each with its own
+header row. Separator ';', decimal '.'. See parse_multiblock_csv().
+
+Output:
+  - decision.md   : structured 6-section Markdown report produced by the LLM
+  - decision.pdf  : A4 landscape PDF rendered from decision.md (via reportlab),
+                    laid out after the reference document analyse_murs_options.pdf
+
+The six sections are mandatory. A report missing one fails the run instead of
+being emitted truncated (see validate_sections).
+
+Run the built-in tests with:  python generate_report.py --test
+"""
+
 import os
+import re
 import sys
 import time
 import argparse
+import unicodedata
+from datetime import date
+
 import pandas as pd
+from dotenv import load_dotenv
 
-MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5")
+import paths
 
-SYSTEM_PROMPT = """Tu es analyste quantitatif spécialisé en flux d'options sur indices.
-Tu produis des notes de marché institutionnelles, factuelles et non spéculatives.
+load_dotenv()
 
-RÈGLES DE FORMAT — IMPÉRATIVES :
-- Le rapport tient sur UNE PAGE maximum (350 mots absolus, jamais plus).
-- EXCLUSIVEMENT des bullet points. Aucun paragraphe narratif.
-- Chaque bullet fait une ligne, deux au maximum.
-- Toute affirmation est ancrée sur un chiffre du tableau fourni.
-- Aucun conseil d'investissement, aucune recommandation d'achat ou de vente.
-- Langue : français.
+# ---------------------------------------------------------------------------
+# Multi-block CSV parsing
+# ---------------------------------------------------------------------------
 
-GRILLE D'INTERPRÉTATION :
-- ratio A/D > 1,5 : pression directionnelle offensive
-- ratio A/D 0,8-1,5 : équilibre / attentisme
-- ratio A/D < 0,8 : dominance défensive (couverture)
-- CALL_WALL = résistance gamma (plafond) ; PUT_WALL = support gamma (plancher)
-- wall_score élevé = ancrage difficile à franchir
-- wall_dte <= 5 : pin risk immédiat, pression physique sur le prix
-- Un verdict BULL avec camp DEFENSE se lit "bull défensif" : maintien des
-  niveaux par la couverture, non par une dynamique acheteuse.
+BLOCK_MARKER = re.compile(r"^\[BLOC_([A-Z])_[A-Z0-9_]+\]\s*$")
 
-STRUCTURE OBLIGATOIRE :
-# SENTIMENT OPTIONS — SPY & QQQ | {date}
+# Human labels used when a block is missing, so the LLM is told rather than
+# left to guess from an absent table.
+BLOCK_LABELS = {
+    "A": "sentiment par horizon (ticker x bucket)",
+    "B": "structure open interest / volume",
+    "C": "regime de volatilite",
+    "D": "flux hors horizon (> 60 DTE)",
+    "E": "top 15 des plus gros ordres",
+}
 
-## Synthèse
-- Biais global : ...
-- Signal le plus lisible : ...
-- Risque principal : ...
 
-## SPY
-- COURT (0-5j) : verdict | conviction | ratio A/D | mur clé
-- MOYEN (6-20j) : ...
-- LONG (21-60j) : ...
+def parse_multiblock_csv(path, sep=";"):
+    """
+    Parse the multi-block macro CSV.
 
-## QQQ
-- (même structure)
+    Returns (header_comment, blocks) where:
+      header_comment : the leading '#' lines joined, verbatim — this is the
+                       LLM's reading key and must be forwarded as-is.
+      blocks         : {"A": DataFrame, "B": DataFrame, ...}
 
-## Niveaux de surveillance
-- 2 à 4 bullets : strikes des murs les plus forts + implication
+    A block whose table is absent (the producer writes a lone
+    '# table absente : ...' line) or empty yields no entry: the dict is
+    partial, never an exception. Comment lines found inside a block are
+    collected as that block's note.
+    """
+    raw = open(path, "r", encoding="utf-8-sig").read().splitlines()
 
-## Divergences
-- 1 à 3 bullets : cross-ticker et structure par terme
+    header_lines = []
+    blocks = {}
+    notes = {}
+
+    current_key = None
+    current_rows = []
+
+    def flush():
+        """Turn the accumulated rows of the current block into a DataFrame."""
+        if current_key is None or not current_rows:
+            return
+        columns = [c.strip() for c in current_rows[0].split(sep)]
+        data = []
+        for line in current_rows[1:]:
+            cells = [c.strip().strip('"') for c in line.split(sep)]
+            # Tolerate ragged rows rather than dropping the whole block.
+            cells = (cells + [""] * len(columns))[:len(columns)]
+            data.append(cells)
+        if not data:
+            return
+        df = pd.DataFrame(data, columns=columns)
+        blocks[current_key] = _coerce_numeric(df)
+
+    for line in raw:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        marker = BLOCK_MARKER.match(stripped)
+        if marker:
+            flush()
+            current_key = marker.group(1)
+            current_rows = []
+            continue
+
+        if stripped.startswith("#"):
+            if current_key is None:
+                header_lines.append(stripped)
+            else:
+                notes.setdefault(current_key, []).append(stripped.lstrip("# ").strip())
+            continue
+
+        if current_key is not None:
+            current_rows.append(stripped)
+
+    flush()
+
+    for key, messages in notes.items():
+        if key not in blocks:
+            print(f"[info] bloc {key} absent : {'; '.join(messages)}")
+
+    return "\n".join(header_lines), blocks
+
+
+def _coerce_numeric(df):
+    """Convert to numbers every column that is fully numeric, 'NA' aside."""
+    out = df.copy()
+    for col in out.columns:
+        candidate = out[col].replace({"NA": None, "": None})
+        converted = pd.to_numeric(candidate, errors="coerce")
+        # Keep the column as text unless every non-NA cell parsed as a number.
+        if candidate.notna().any() and converted.notna().sum() == candidate.notna().sum():
+            out[col] = converted
+    return out
+
+
+def format_macro_for_prompt(header_comment, blocks):
+    """
+    Render the macro summary for the prompt: the reading key verbatim, then
+    each block as a Markdown table. Missing blocks are named explicitly.
+    """
+    parts = []
+    if header_comment:
+        parts.append("--- CLE DE LECTURE (generee par le module de calcul) ---")
+        parts.append(header_comment)
+
+    for key in ["A", "B", "C", "D", "E"]:
+        label = BLOCK_LABELS[key]
+        if key in blocks and not blocks[key].empty:
+            parts.append(f"\n[BLOC {key}] {label}")
+            parts.append(blocks[key].to_markdown(index=False))
+        else:
+            parts.append(
+                f"\n[BLOC {key}] {label} : BLOC ABSENT — donnee indisponible "
+                f"pour ce run, ne rien en inferer."
+            )
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# System prompt
+# ---------------------------------------------------------------------------
+# Translated from skill_extracted/wall-verdict-decision/SKILL.md and its
+# reference files (matrice.md, concepts.md).
+#
+# The ETF half (Etape 0 / Etape 3 / section 1) was rewritten for the
+# macro_sentiment_summary.csv schema: signed dealer gamma replaces the legacy
+# ATTAQUE/DEFENSE camps. The single-stock half (Etape 1, Etape 2, the 8-case
+# matrix, the max-pain exclusion) is unchanged.
+
+SYSTEM_PROMPT = """Tu es un analyste quantitatif spécialisé en murs d'options (gamma walls).
+Tu transformes deux tables de données quantitatives pré-calculées en un rapport de décision
+structuré destiné à un trader expérimenté.
+
+=== PRINCIPE DIRECTEUR ===
+La décision de position se prend EXCLUSIVEMENT sur l'analyse des murs des ACTIONS (shortlist).
+La table ETF (SPY/QQQ) sert UNIQUEMENT à moduler la taille des positions — jamais à en créer une.
+Max Pain : ne pas l'utiliser ni le commenter même si la colonne est présente.
+Analyse PURE TABLE : ne pas faire de recherche web ni supposer de catalyseurs externes.
+
+=== CE QUI N'ENTRE PAS DANS LA DÉCISION ===
+- Max Pain (aucun mécanisme obligatoire, contrairement au hedging gamma)
+- alignement = OPPOSE : artefact de convention, jamais un veto
+- Les colonnes marquées NA : c'est une limite de données, PAS un signal.
+  Les ignorer purement et simplement, ne jamais en inférer quoi que ce soit,
+  ne pas les commenter comme si l'absence était une information.
+
+=== ÉTAPE 0 — SENTIMENT ETF PAR HORIZON ===
+Source : macro_sentiment_summary.csv, un résumé multi-blocs SPY/QQQ. Aucun verdict n'y est
+pré-calculé : les blocs livrent des mesures brutes, c'est toi qui les lis.
+
+Clé de lecture des indicateurs :
+
+| Indicateur | Lecture |
+|---|---|
+| gex_ratio | Gamma dealer signé, borné [-1, +1]. > +0.10 : dealers LONGS gamma, marché ancré, volatilité écrasée. < -0.10 : dealers COURTS gamma, mouvements amplifiés. Entre les deux : neutre. C'est le signal pilote de l'horizon. |
+| net_flow | Direction du flux en notionnel, bornée [-1, +1]. Positif = flux acheteur net, négatif = vendeur net. |
+| put_call_value | Put/call en valeur. > 1.3 : biais défensif. < 0.8 : biais offensif. |
+| skew | Écart d'IV entre puts et calls OTM, en points de vol. Élevé = demande de protection. PEUT ÊTRE NA. |
+| concordance | Nombre de signaux directionnels alignés. À lire IMPÉRATIVEMENT sur n_signaux_dispo : 1 sur 1 n'est pas 1 sur 3. |
+| n_signaux_dispo | Nombre de signaux directionnels réellement disponibles (non NA) sur les 3 possibles. |
+| taux_exploitable | Part du flux portant un sens d'exécution. < 0.40, ou n_flux < 10 : bucket peu fiable, NE PAS s'en servir pour moduler. |
+| term_slope | > 1 : backwardation, stress immédiat pricé. < 1 : contango, régime normal. PEUT ÊTRE NA. |
+| iv_rank | > 70 : prime d'événement, le contexte est fragile. < 30 : régime calme. |
+| vol_oi_ratio | > 1 : positionnement frais. Bas : structure ancienne, déjà en place. |
+| oi_concentration | Part de l'open interest tenue par les 3 strikes livrés. Élevée = structure concentrée sur peu de niveaux. |
+| Bloc D | Flux au-delà de 60 DTE, hors des horizons de décision. Un très gros ordre y est un signal de positionnement à SIGNALER dans la narration, jamais à traduire en modulation. |
+| Bloc E | Les 15 plus gros ordres bruts. Sert à recouper les agrégats et à repérer ce qu'ils lissent : un bucket dont le net_flow tient à un seul ordre doit être lu avec prudence. |
+
+Horizons : COURT (0-5 DTE), MOYEN (6-20), LONG (21-60).
+
+Pour CHAQUE horizon, établir :
+1. Direction : bullish / bearish / neutral — fondée sur net_flow, put_call_value, skew et
+   leur concordance rapportée à n_signaux_dispo.
+2. Position dealer : long gamma / short gamma / neutre — lue sur gex_ratio SEULEMENT.
+   Ne jamais confondre ces deux axes : la direction dit où va le flux, le gamma dit si le
+   marché est ancré ou amplifié.
+3. Justification narrative : 1-2 phrases citant les chiffres qui portent la conclusion.
+4. Effet sur les positions du jour : quels tickers actions relèvent de cet horizon
+   (via leur wall_dte) et dans quel sens leur taille est modulée.
+
+Divergence SPY / QQQ : deux lignes par horizon. Si elles divergent, retenir celle du ticker
+le plus proche du titre analysé — QQQ pour la tech Nasdaq, SPY sinon — et SIGNALER la
+divergence dans la narration. Ne jamais trancher silencieusement.
+
+Bucket peu fiable (taux_exploitable < 0.40 ou n_flux < 10) : le dire, et ne pas moduler sur
+cet horizon. L'absence de modulation est une décision, elle doit être écrite.
+
+=== ÉTAPE 1 — LIRE ET FIABILISER LA TABLE SHORTLIST ===
+Colonnes attendues : ticker, spot, wall_type (PUT_WALL/CALL_WALL), wall_strike, wall_regime (NORMAL/FRANCHI),
+wall_dte, norm_dist_wall, p_touch, ratio_pilote, canal_pilote, scenario, regime_gamma, conviction, flow_total_qualifie.
+
+Filtres de fiabilité à appliquer AVANT toute recommandation :
+1. p_touch < 0.60 → ticker hors jeu. Mentionner en une ligne dans les exclusions.
+2. regime_gamma = NEUTRE ou ND → pas de position (aucune force identifiable).
+3. Contradiction ratio/gamma : ratio ≥ 2.0 avec gamma LONG, ou ratio ≤ 0.5 avec gamma SHORT → signal illisible.
+   Si canal_pilote = DOLLAR : lire la direction sur regime_gamma SEULEMENT, jamais sur le ratio.
+4. Ratio extrême (≥ 8 ou = 99) : avertir que le ratio peut reposer sur 1-2 gros trades.
+5. flow_total_qualifie < 2 000 000 → signal non crédible. (Sauf si la table est déjà pré-filtrée.)
+6. Si p_touch absent mais norm_dist_wall et wall_dte présents → reconstruire :
+   p_touch = 2 × Φ(−z), z = norm_dist_wall / √(0.6904 × wall_dte)
+
+Contrôle de cohérence :
+- Reconstruire le mouvement journalier implicite : expected_move_1d = |spot − wall_strike| / norm_dist_wall
+- Convertir en vol annualisée : vol_ann = (expected_move_1d / spot) × √252 × 100
+- Vol nettement supérieure à la normale → signaler prime d'événement potentielle (p_touch surestimé).
+
+=== ÉTAPE 2 — ROUTER CHAQUE TICKER DANS LA MATRICE ===
+Clé de routage : wall_regime × wall_type × regime_gamma (LONG/LONG_FORT = LONG, SHORT/SHORT_FORT = SHORT)
+
+| Régime | Mur | Gamma | Cas | Position |
+|---|---|---|---|---|
+| NORMAL | PUT_WALL | LONG | 1 | Bull put spread au strike du mur (ou ordre achat action au mur) |
+| NORMAL | PUT_WALL | SHORT | 2 | Bear put spread (achat put au spot, vente put sous le mur) |
+| NORMAL | CALL_WALL | LONG | 3 | Covered call / collar (action + vente call au mur ± put) |
+| NORMAL | CALL_WALL | SHORT | 4 | Long call au mur ou au-dessus — JAMAIS de collar ici |
+| FRANCHI | PUT_WALL | LONG | 5 | Action vers le mur (sortie avant le strike) + vente call optionnelle |
+| FRANCHI | PUT_WALL | SHORT | 6 | Aucune position — pas d'ancrage |
+| FRANCHI | CALL_WALL | LONG | 7 | Attendre le repli et acheter au mur ; ou cash-secured put |
+| FRANCHI | CALL_WALL | SHORT | 8 | Aucune position — pas d'ancrage |
+
+Dimensionnement par conviction :
+- FORTE = taille pleine
+- MOYENNE = demi-taille
+- FAIBLE = abstention
+
+Fiches de chaque cas :
+CAS 1 : Support tient. Bull put spread : vendre put au mur + acheter put plus bas.
+  Trajet adverse : flush à travers le support (la jambe achetée borne la perte ; si assigné → réception actions = plan).
+CAS 2 : Support cède. Bear put spread à débit. Trajet adverse : rebond de chat mort (triple dégât : delta, thêta, vol).
+  Parade : échéance longue, entrée en 2 tranches, taille = perte totale acceptable.
+CAS 3 : Résistance tient. Covered call / collar. Trajet adverse : détour vers le bas (le collar absorbe, pas de stop).
+CAS 4 : Résistance saute. Long call. NE PAS vendre de call. Trajet adverse : détour (échéance ≥ DTE du mur, tranches).
+CAS 5 : Franchi PUT, gamma LONG. Action vers le mur + vente call optionnelle.
+  Trajet adverse : stop whipsaw. Parade : UNE protection (stop 2.5-3 EM OU put), jamais les deux.
+CAS 6 : Franchi PUT, gamma SHORT. Aucune position. S'abstenir est une position.
+CAS 7 : Franchi CALL, gamma LONG. Cash-secured put au mur ou ordre achat limite.
+  Trajet adverse : dépassement / assignation. Parade : vendre put légèrement SOUS le strike, cash disponible.
+CAS 8 : Franchi CALL, gamma SHORT. Aucune position.
+
+=== ÉTAPE 3 — MODULER LA TAILLE PAR LE SENTIMENT ETF ===
+Pour chaque position retenue :
+1. Associer wall_dte à l'horizon ETF (0-5 → COURT, 6-20 → MOYEN, 21+ → LONG).
+2. Identifier la famille de la position :
+   - VENTE de prime : cas 1, 3, 5, 7
+   - ACHAT de prime : cas 2, 4
+3. Appliquer la règle, fondée sur la position dealer de l'horizon (gex_ratio) :
+   - Vente de prime + marché instable (dealers SHORT gamma) → réduire d'un cran
+     (FORTE → MOYENNE, MOYENNE → FAIBLE)
+   - Achat de prime + marché ancré (dealers LONG gamma) → réduire d'un cran
+   - Tous les autres cas (y compris gamma neutre) → taille inchangée
+4. Bucket peu fiable sur cet horizon → aucune modulation, et le dire.
+5. Si toutes les positions sont de la même famille → signaler la corrélation.
+Toujours expliquer la modulation. Jamais un chiffre de taille sans sa raison.
+
+=== ÉTAPE 4 — FORMAT DE SORTIE OBLIGATOIRE ===
+Produire EXACTEMENT les 6 sections suivantes, dans cet ordre, avec ces titres exacts
+en '## ' (aucune section supplémentaire, aucune omise) :
+
+## 1. Sentiment ETF par horizon
+Tableau Markdown à 6 colonnes, exactement ces en-têtes :
+Horizon | QQQ | SPY | Gamma dealer indice | Sentiment | Effet sur les positions du jour
+Trois lignes : COURT, MOYEN, LONG. Dans la colonne Horizon, mettre le libellé puis les
+bornes DTE sur une seconde ligne, séparées par <br/> (ex : `COURT<br/>0-5 jours`).
+Colonnes QQQ et SPY : la direction lue, suivie du gex_ratio entre parenthèses
+(ex : `bearish (gex -0.22)`). Colonne Gamma dealer indice : `Long`, `Short`, `Neutre` ou
+`Divergent`. Colonne Sentiment : `Marché ancré`, `Instable`, `Neutre` ou `Inexploitable`.
+Puis 2 à 3 paragraphes courts : lecture d'ensemble, divergences éventuelles entre indices,
+sensibilité à l'horizon (un mur proche d'une borne de bucket change de contexte).
+
+## 2. Tableau de décision
+Tableau Markdown, exactement ces en-têtes :
+Ticker | Cas | Position (terme technique) | Sens | Taille | Point d'attention
+Les tickers écartés figurent avec « Aucune » en Position, « — » en Cas/Sens/Taille, et la
+raison en un mot en Point d'attention. Colonne Sens : `Haussier`, `Baissier`,
+`Haussier borné`, `Baissier borné` ou `—`.
+Sous le tableau, une ligne en italique (*...*) : combien de positions retenues sur combien
+de tickers analysés, et le fait marquant du run.
+
+## 3. Positions retenues
+Une sous-section par position retenue, titrée en '### ' selon ce format exact :
+`### TICKER — Cas N : REGIME · TYPE_MUR · gamma XXX`
+Corps en paragraphes rédigés (pas de liste à puces), incluant dans cet ordre :
+la lecture du signal (pourquoi ce cas, chiffres à l'appui), la position concrète avec les
+strikes et l'échéance, puis les quatre intitulés suivants EN GRAS dans le fil du texte,
+jamais en sous-titres : **Modulation :**, **Trajet adverse :**, **Parade :**,
+**Invalidation :**. L'invalidation est structurelle (regime_gamma qui bascule, wall_oi qui
+s'érode) — JAMAIS un niveau de prix.
+Si aucune position n'est retenue, écrire un paragraphe l'expliquant.
+
+## 4. Exclusions qui méritent un regard
+Tableau Markdown : Ticker | Motif | Lecture
+La colonne Lecture est un paragraphe rédigé de 2 à 4 phrases, pas un mot-clé : ce qui
+bloque, ce qui pourrait changer, quoi surveiller.
+
+## 5. Contrôle de volatilité implicite
+Commencer par une ligne rappelant la formule de reconstruction.
+Puis un tableau : Ticker | Mouvement journalier | En % du spot | Volatilité annualisée | Lecture
+Terminer par une note en italique (*...*).
+
+## 6. Garde-fous
+Un tableau Markdown à 2 colonnes, en-têtes : Thème | Consigne
+Une ligne par thème, dans cet ordre : `Avant d'entrer`, `Pendant la position`,
+`Corrélation entre positions`, `Dimensionnement`, plus toute ligne contextuelle du jour
+(ex. `Divergence des indices`, `Fiabilité des buckets`) insérée avant `Dimensionnement`.
+Contenu obligatoire réparti dans ces lignes :
+- Vérifier la vol implicite réelle et l'absence d'événement dans la fenêtre avant d'entrer.
+- Relancer le pipeline tous les 2-3 jours. Si regime_gamma bascule ou wall_oi s'érode sur
+  2 relevés → sortir.
+- Signaler si toutes les positions sont de même famille.
+- Dimensionner petit tant que le taux de réussite par cellule n'est pas mesuré.
+Après le tableau, une dernière ligne en italique (*...*) : lecture de structure, pas un
+conseil d'investissement ; les positions réelles des dealers restent inobservables et un
+mur peut se dissoudre sans prévenir.
+
+Rappels de fond (pour l'argumentation) :
+- p_touch répond à "le prix y arrive-t-il ?" ; regime_gamma à "le mur tient-il ?". Ne jamais les fusionner.
+- Le signal donne le OÙ, jamais le QUAND : les positions doivent survivre au trajet.
+- Un contre-mouvement de 1-2 EM journaliers est du bruit prévu, pas une invalidation.
+- regime_gamma = la seule colonne sans convention de camp → référence en cas de doute.
+- Côté ETF, gex_ratio joue le même rôle : c'est la seule mesure sans convention de camp.
 """
 
 
-def build_user_prompt(agg_md, comp_md, date_str):
+# ---------------------------------------------------------------------------
+# Section contract — a report missing a section fails, it is not emitted truncated
+# ---------------------------------------------------------------------------
+
+REQUIRED_SECTIONS = [
+    ("1. Sentiment ETF par horizon",        "sentiment etf"),
+    ("2. Tableau de décision",              "tableau de decision"),
+    ("3. Positions retenues",               "positions retenues"),
+    ("4. Exclusions qui méritent un regard", "exclusions"),
+    ("5. Contrôle de volatilité implicite", "controle de volatilite"),
+    ("6. Garde-fous",                       "garde-fous"),
+]
+
+SECTION_PATTERN = re.compile(r"^##\s+(?!#)(.+)$", re.MULTILINE)
+
+
+def strip_accents(text):
+    """Fold accents so section matching survives the LLM's typography."""
+    decomposed = unicodedata.normalize("NFD", str(text))
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn").lower()
+
+
+def split_sections(md_text):
+    """Split the LLM Markdown into [(title, body), ...] on '## ' headings."""
+    sections = []
+    matches = list(SECTION_PATTERN.finditer(md_text))
+    for i, match in enumerate(matches):
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(md_text)
+        sections.append((match.group(1).strip(), md_text[match.end():end].strip()))
+    return sections
+
+
+def validate_sections(md_text):
+    """
+    Return the list of missing section labels. Empty list = report complete.
+    Order is not enforced, presence is: a section that never got written is a
+    truncated report, and the caller must fail rather than publish it.
+    """
+    found = [strip_accents(title) for title, _ in split_sections(md_text)]
+    missing = []
+    for label, needle in REQUIRED_SECTIONS:
+        if not any(needle in title for title in found):
+            missing.append(label)
+    return missing
+
+
+# ---------------------------------------------------------------------------
+# LLM provider helpers
+# ---------------------------------------------------------------------------
+
+# Budget de sortie par fournisseur. Le rapport en 6 sections est long : il lui
+# faut de la marge, sinon validate_sections le rejette comme tronque.
+# Groq (palier gratuit) compte input + max_tokens dans sa limite de 12 000 TPM,
+# d'ou un plafond plus bas ; surchargeable par LLM_MAX_TOKENS.
+DEFAULT_MAX_TOKENS = {"anthropic": 16000, "groq": 4096}
+
+
+def _resolve_max_tokens(provider):
+    override = os.environ.get("LLM_MAX_TOKENS")
+    if override and override.strip().isdigit():
+        return int(override.strip())
+    return DEFAULT_MAX_TOKENS.get(provider, 4096)
+
+
+def _call_anthropic(api_key, system_text, user_text):
+    import anthropic
+    client = anthropic.Anthropic(api_key=api_key)
+    # Defaut : Claude Opus 5.
+    model = os.environ.get("CLAUDE_MODEL", "claude-opus-5")
+    # temperature / top_p / top_k sont rejetes (400) sur Opus 5, Opus 4.7/4.8 et
+    # Sonnet 5 : le style se pilote par le system prompt, plus par sampling.
+    for attempt in range(2):
+        try:
+            resp = client.messages.create(
+                model=model,
+                max_tokens=_resolve_max_tokens("anthropic"),
+                system=system_text,
+                messages=[{"role": "user", "content": user_text}],
+            )
+            return "".join(b.text for b in resp.content if b.type == "text"), resp.usage
+        except (anthropic.APIError, anthropic.RateLimitError, anthropic.APIConnectionError) as e:
+            if attempt == 0:
+                print(f"[Avertissement] Erreur Anthropic ({e}). Retry dans 2s...", file=sys.stderr)
+                time.sleep(2)
+            else:
+                raise
+    return None, None
+
+
+def _call_groq(api_key, system_text, user_text):
+    from groq import Groq
+    client = Groq(api_key=api_key)
+    model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+    messages = [
+        {"role": "system", "content": system_text},
+        {"role": "user", "content": user_text},
+    ]
+    for attempt in range(2):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                max_tokens=_resolve_max_tokens("groq"),
+                temperature=0.2,
+            )
+            return resp.choices[0].message.content, resp.usage
+        except Exception as e:
+            if attempt == 0:
+                print(f"[Avertissement] Erreur Groq ({e}). Retry dans 2s...", file=sys.stderr)
+                time.sleep(2)
+            else:
+                raise
+    return None, None
+
+
+def _call_api(provider, api_key, system_text, user_text):
+    if provider == "anthropic":
+        return _call_anthropic(api_key, system_text, user_text)
+    return _call_groq(api_key, system_text, user_text)
+
+
+# ---------------------------------------------------------------------------
+# Prompt builder
+# ---------------------------------------------------------------------------
+
+def build_user_prompt(shortlist_md, macro_md, date_str):
     return f"""Date d'analyse : {date_str}
 
-TABLEAU AGRÉGÉ (6 lignes — un groupe ticker x horizon par ligne) :
-{agg_md}
+=== TABLE 1 : SHORTLIST ACTIONABLE (murs d'options single-stock) ===
+{shortlist_md}
 
-INDICATEURS COMPOSITES :
-{comp_md}
+=== TABLE 2 : SENTIMENT MACRO SPY/QQQ (resume multi-blocs) ===
+{macro_md}
 
-Produis le rapport en respectant strictement la structure et la limite d'une page."""
+Applique les instructions du système dans l'ordre (Étape 0 → 1 → 2 → 3 → 4) et produis les 6 sections obligatoires.
+Ne fais aucune recherche externe. Reste sur les données fournies.
+Les valeurs NA sont des données manquantes : ignore-les, n'en tire aucune conclusion."""
+
+
+# ---------------------------------------------------------------------------
+# PDF renderer — layout follows the reference analyse_murs_options.pdf
+# ---------------------------------------------------------------------------
+
+# Palette
+NAVY    = "#1F3864"
+BLEU    = "#2E5FA3"
+GRIS    = "#F2F5FA"
+VERT    = "#2E7D4F"
+ROUGE   = "#B03A3A"
+VERT_BG = "#EAF4EE"
+OR_PALE = "#FBF6E8"
+OR_BORD = "#C89B2A"
+BORD    = "#B8C4D8"
+
+TABLE_ROW = re.compile(r"^\s*\|")
+TABLE_SEP = re.compile(r"^\s*\|[\s:|-]+\|?\s*$")
+
+
+def md_inline(text):
+    """Convert inline Markdown to reportlab markup, escaping the rest."""
+    out = (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+    out = out.replace("&lt;br/&gt;", "<br/>").replace("&lt;br&gt;", "<br/>")
+    out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
+    out = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<i>\1</i>", out)
+    out = re.sub(r"`([^`]+)`", r"<font face='Courier'>\1</font>", out)
+    return out
+
+
+def parse_md_table(lines):
+    """Parse consecutive Markdown table lines into a list of cell lists."""
+    rows = []
+    for line in lines:
+        if TABLE_SEP.match(line):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        rows.append(cells)
+    return rows
+
+
+def group_blocks(body):
+    """
+    Walk a section body in order and group it into ('table', rows),
+    ('heading', text) and ('prose', text) chunks. Sequential grouping is what
+    lets a formula line sit before its table and a note after it.
+    """
+    chunks = []
+    table_buffer = []
+
+    def flush_table():
+        if table_buffer:
+            chunks.append(("table", parse_md_table(table_buffer)))
+            table_buffer.clear()
+
+    for line in body.split("\n"):
+        stripped = line.strip()
+        if TABLE_ROW.match(stripped):
+            table_buffer.append(stripped)
+            continue
+        flush_table()
+        if not stripped:
+            continue
+        if stripped.startswith("###"):
+            chunks.append(("heading", stripped.lstrip("#").strip()))
+        else:
+            chunks.append(("prose", stripped.lstrip("-•").strip()))
+    flush_table()
+    return chunks
+
+
+def render_pdf(md_text, output_path, date_str=None, subtitle=None):
+    """Render the LLM's 6-section Markdown into the reference A4-landscape layout."""
+    try:
+        from reportlab.lib.pagesizes import A4, landscape
+        from reportlab.lib import colors
+        from reportlab.platypus import (
+            SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, HRFlowable,
+        )
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.pdfgen import canvas as rl_canvas
+    except ImportError:
+        print("[Avertissement] reportlab absent — PDF ignoré. Installez : pip install reportlab",
+              file=sys.stderr)
+        return False
+
+    C = colors.HexColor
+    date_str = date_str or date.today().strftime("%d/%m/%Y")
+
+    class NumberedCanvas(rl_canvas.Canvas):
+        """Running header on every page plus 'Page n sur N' in the footer."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._pages = []
+
+        def showPage(self):
+            self._pages.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            total = len(self._pages)
+            width = landscape(A4)[0]
+            for state in self._pages:
+                self.__dict__.update(state)
+                self.setFont("Helvetica", 8)
+                self.setFillColor(C(NAVY))
+                self.drawString(25, landscape(A4)[1] - 18,
+                                "Analyse des murs d'options - OPTIONCHART v5")
+                self.setFillColor(colors.grey)
+                self.drawRightString(width - 25, landscape(A4)[1] - 18,
+                                     f"Page {self._pageNumber}")
+                self.drawRightString(
+                    width - 25, 15,
+                    f"Page {self._pageNumber} sur {total} - Rapport de Décision OptionCharts",
+                )
+                super().showPage()
+            super().save()
+
+    styles = getSampleStyleSheet()
+    title_s = ParagraphStyle("T", parent=styles["Heading1"], fontSize=16,
+                             textColor=C(NAVY), spaceAfter=2)
+    sub_s   = ParagraphStyle("S", parent=styles["Normal"], fontSize=8.5,
+                             textColor=colors.grey, spaceAfter=6)
+    h2_s    = ParagraphStyle("H2", parent=styles["Heading2"], fontSize=12,
+                             textColor=C(BLEU), spaceBefore=10, spaceAfter=4)
+    h3_s    = ParagraphStyle("H3", parent=styles["Heading3"], fontSize=10,
+                             textColor=C(NAVY), spaceBefore=8, spaceAfter=3)
+    body_s  = ParagraphStyle("B", parent=styles["Normal"], fontSize=9, leading=13,
+                             spaceAfter=3)
+    note_s  = ParagraphStyle("N", parent=body_s, fontSize=8, textColor=colors.grey)
+    cell_s  = ParagraphStyle("C", parent=styles["Normal"], fontSize=8, leading=11)
+    cell_h  = ParagraphStyle("CH", parent=cell_s, textColor=colors.white,
+                             fontName="Helvetica-Bold")
+    enc_th  = ParagraphStyle("ET", parent=cell_s, fontName="Helvetica-Bold",
+                             textColor=C(NAVY), fontSize=8.5)
+    enc_b   = ParagraphStyle("EB", parent=cell_s, fontSize=8.5, leading=11.5)
+
+    doc = SimpleDocTemplate(
+        output_path, pagesize=landscape(A4),
+        leftMargin=25, rightMargin=25, topMargin=32, bottomMargin=35,
+    )
+    page_w = landscape(A4)[0] - 50
+
+    story = [
+        Paragraph("Analyse des murs d'options — décision du jour", title_s),
+        Paragraph(subtitle or f"Pipeline OPTIONCHART v5 · décision sur les murs actions, "
+                              f"modulée par le sentiment ETF · {date_str}", sub_s),
+        HRFlowable(width="100%", thickness=1.5, color=C(BLEU), spaceAfter=8),
+    ]
+
+    def section_index(title):
+        match = re.match(r"\s*(\d+)", title)
+        return int(match.group(1)) if match else 0
+
+    def colour_sens(text):
+        """Colour the Sens column: green for bullish, red for bearish."""
+        folded = strip_accents(text)
+        if "haussier" in folded:
+            return f"<font color='{VERT}'><b>{md_inline(text)}</b></font>"
+        if "baissier" in folded:
+            return f"<font color='{ROUGE}'><b>{md_inline(text)}</b></font>"
+        return md_inline(text)
+
+    def build_table(rows, highlight_retained=False):
+        """Standard table: navy header, zebra striping, thin grid."""
+        if not rows:
+            return None
+        header = rows[0]
+        n_cols = len(header)
+        headers_folded = [strip_accents(h) for h in header]
+
+        idx_sens = next((i for i, h in enumerate(headers_folded) if h == "sens"), None)
+        idx_pos = next((i for i, h in enumerate(headers_folded) if "position" in h), None)
+
+        data, retained = [], []
+        for r_i, row in enumerate(rows):
+            row = (row + [""] * n_cols)[:n_cols]
+            if r_i == 0:
+                data.append([Paragraph(md_inline(c), cell_h) for c in row])
+                continue
+            cells = []
+            for c_i, cell in enumerate(row):
+                markup = colour_sens(cell) if c_i == idx_sens else md_inline(cell)
+                cells.append(Paragraph(markup, cell_s))
+            data.append(cells)
+            if highlight_retained and idx_pos is not None:
+                value = strip_accents(row[idx_pos]).strip()
+                retained.append(bool(value) and "aucune" not in value and value != "-")
+
+        table = Table(data, colWidths=[page_w / n_cols] * n_cols, repeatRows=1)
+        style = [
+            ("BACKGROUND", (0, 0), (-1, 0), C(NAVY)),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("INNERGRID", (0, 0), (-1, -1), 0.4, C(BORD)),
+            ("BOX", (0, 0), (-1, -1), 0.6, C(NAVY)),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ]
+        for r_i in range(1, len(data)):
+            if highlight_retained and retained[r_i - 1]:
+                style.append(("BACKGROUND", (0, r_i), (-1, r_i), C(VERT_BG)))
+            elif r_i % 2 == 0:
+                style.append(("BACKGROUND", (0, r_i), (-1, r_i), C(GRIS)))
+        table.setStyle(TableStyle(style))
+        return table
+
+    def build_guard_box(rows, trailing_notes):
+        """Garde-fous: cream background, thick gold left border, theme/advice rows."""
+        data = [[Paragraph("GARDE-FOUS ET RÈGLES D'EXÉCUTION", enc_th)]]
+        body_rows = rows[1:] if rows else []
+        content = []
+        for row in body_rows:
+            if len(row) >= 2:
+                content.append([Paragraph(md_inline(row[0]), enc_th),
+                                Paragraph(md_inline(row[1]), enc_b)])
+            elif row and row[0].strip():
+                content.append([Paragraph("", enc_th), Paragraph(md_inline(row[0]), enc_b)])
+
+        inner = Table(content, colWidths=[page_w * 0.20, page_w * 0.76]) if content else None
+        if inner is not None:
+            inner.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            data.append([inner])
+        for note in trailing_notes:
+            data.append([Paragraph(md_inline(note), note_s)])
+
+        box = Table(data, colWidths=[page_w])
+        box.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), C(OR_PALE)),
+            ("BOX", (0, 0), (-1, -1), 0.5, C(BORD)),
+            ("LINEBEFORE", (0, 0), (0, -1), 4, C(OR_BORD)),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 10),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+        ]))
+        return box
+
+    for title, body in split_sections(md_text):
+        index = section_index(title)
+        story.append(Paragraph(md_inline(title), h2_s))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=C(BORD), spaceAfter=4))
+
+        chunks = group_blocks(body)
+
+        if index == 6:
+            tables = [c for k, c in chunks if k == "table"]
+            proses = [c for k, c in chunks if k == "prose"]
+            rows = tables[0] if tables else []
+            story.append(build_guard_box(rows, proses))
+            story.append(Spacer(1, 8))
+            continue
+
+        for kind, content in chunks:
+            if kind == "table":
+                table = build_table(content, highlight_retained=(index == 2))
+                if table is not None:
+                    story.append(table)
+                    story.append(Spacer(1, 6))
+            elif kind == "heading":
+                story.append(Paragraph(md_inline(content), h3_s))
+            else:
+                style = note_s if content.startswith("*") and content.endswith("*") else body_s
+                story.append(Paragraph(md_inline(content), style))
+        story.append(Spacer(1, 4))
+
+    doc.build(story, canvasmaker=NumberedCanvas)
+    print(f"[ok] Rapport PDF écrit dans {output_path}")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+def _run_tests():
+    """
+    Deleguer a tests/test_generate_report.py.
+
+    Import paresseux : un run de production ne charge pas la suite de tests, et
+    un dossier tests/ absent ne casse que --test, pas le pipeline.
+    """
+    sys.path.insert(0, str(paths.ROOT / "tests"))
+    from test_generate_report import run_tests
+    return run_tests()
 
 
 def main():
-    p = argparse.ArgumentParser(description="Générateur de rapport options-flow via l'API Claude")
-    p.add_argument("--agg", required=True, help="Chemin du CSV macro_aggregated.csv")
-    p.add_argument("--composite", required=True, help="Chemin du CSV macro_composite.csv")
-    p.add_argument("--out", default="rapport.md", help="Fichier markdown de sortie")
-    p.add_argument("--date", default=None, help="Date d'analyse (ex: DD/MM/YYYY)")
+    p = argparse.ArgumentParser(
+        description="LLM decision engine: shortlist + macro → decision.md + decision.pdf")
+    p.add_argument("--shortlist", default=str(paths.SHORTLIST_CSV),
+                   help="shortlist_actionable.csv (sep=;)")
+    p.add_argument("--macro", default=str(paths.MACRO_SUMMARY_CSV),
+                   help="macro_sentiment_summary.csv (CSV multi-blocs, sep=;)")
+    p.add_argument("--out", default=str(paths.DECISION_BASE),
+                   help="Output base path (no extension)")
+    p.add_argument("--date", default=None, help="Date d'analyse (ex: 31/07/2025)")
+    p.add_argument("--test", action="store_true", help="Exécuter les tests unitaires intégrés")
     args = p.parse_args()
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if args.test:
+        sys.exit(0 if _run_tests() else 1)
+
+    # Resolve provider & API key
+    provider = os.environ.get("LLM_PROVIDER", "").lower()
+    if not provider:
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            provider = "anthropic"
+        elif os.environ.get("GROQ_API_KEY"):
+            provider = "groq"
+        else:
+            print("[Erreur] Aucune clé API trouvée. Définissez ANTHROPIC_API_KEY ou GROQ_API_KEY dans .env",
+                  file=sys.stderr)
+            sys.exit(1)
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY") if provider == "anthropic" else os.environ.get("GROQ_API_KEY")
+    key_var = "ANTHROPIC_API_KEY" if provider == "anthropic" else "GROQ_API_KEY"
     if not api_key:
-        print("[Erreur] La clé d'API ANTHROPIC_API_KEY n'est pas définie dans les variables d'environnement.", file=sys.stderr)
-        print("Veuillez la définir via `set ANTHROPIC_API_KEY=your_key` (Windows) ou `$env:ANTHROPIC_API_KEY=\"your_key\"` (PowerShell).", file=sys.stderr)
+        print(f"[Erreur] Clé {key_var} non définie dans .env", file=sys.stderr)
         sys.exit(1)
 
-    try:
-        import anthropic
-    except ImportError:
-        print("[Erreur] Le module 'anthropic' n'est pas installé dans l'environnement Python.", file=sys.stderr)
-        print("Installez-le avec `pip install anthropic>=0.40 tabulate`.", file=sys.stderr)
+    for path in [args.shortlist, args.macro]:
+        if not os.path.exists(path):
+            print(f"[Erreur] Fichier introuvable : {path}", file=sys.stderr)
+            sys.exit(1)
+
+    paths.ensure_outputs()
+    shortlist_df = pd.read_csv(args.shortlist, sep=";", decimal=",")
+    header_comment, macro_blocks = parse_multiblock_csv(args.macro)
+
+    if not macro_blocks:
+        print(f"[Erreur] Aucun bloc exploitable dans {args.macro}", file=sys.stderr)
         sys.exit(1)
 
+    missing_blocks = [k for k in BLOCK_LABELS if k not in macro_blocks]
+    if missing_blocks:
+        print(f"[Avertissement] Blocs macro absents : {', '.join(sorted(missing_blocks))}",
+              file=sys.stderr)
+
+    date_str = args.date or date.today().strftime("%d/%m/%Y")
+    macro_md = format_macro_for_prompt(header_comment, macro_blocks)
+
+    print(f"[info] {len(shortlist_df)} tickers dans la shortlist | "
+          f"{len(macro_blocks)} blocs macro ({', '.join(sorted(macro_blocks))})")
+    print(f"[info] Fournisseur LLM : {provider}")
+
+    user_text = build_user_prompt(shortlist_df.to_markdown(index=False), macro_md, date_str)
+
+    print("[info] Appel LLM en cours...")
     try:
-        agg = pd.read_csv(args.agg, sep=";", decimal=",")
+        texte, usage = _call_api(provider, api_key, SYSTEM_PROMPT, user_text)
     except Exception as e:
-        print(f"[Erreur] Impossible de lire le fichier agrégé '{args.agg}': {e}", file=sys.stderr)
+        print(f"[Erreur] Échec de l'appel API ({provider}) : {e}", file=sys.stderr)
         sys.exit(1)
 
-    try:
-        comp = pd.read_csv(args.composite, sep=";", decimal=",")
-    except Exception as e:
-        print(f"[Erreur] Impossible de lire le fichier composite '{args.composite}': {e}", file=sys.stderr)
+    if not texte:
+        print("[Erreur] L'API a retourné une réponse vide.", file=sys.stderr)
         sys.exit(1)
 
-    date_str = args.date or pd.Timestamp.today().strftime("%d/%m/%Y")
+    if usage:
+        in_t = getattr(usage, "input_tokens", getattr(usage, "prompt_tokens", "?"))
+        out_t = getattr(usage, "output_tokens", getattr(usage, "completion_tokens", "?"))
+        print(f"[Tokens] in={in_t} out={out_t}")
 
-    client = anthropic.Anthropic(api_key=api_key)
-
-    user_prompt = build_user_prompt(
-        agg.to_markdown(index=False),
-        comp.to_markdown(index=False),
-        date_str,
-    )
-
-    max_retries = 1
-    resp = None
-    for attempt in range(max_retries + 1):
-        try:
-            resp = client.messages.create(
-                model=MODEL,
-                max_tokens=1200,
-                temperature=0.2,
-                system=SYSTEM_PROMPT.format(date=date_str),
-                messages=[{
-                    "role": "user",
-                    "content": user_prompt,
-                }],
-            )
-            break
-        except (anthropic.APIError, anthropic.RateLimitError, anthropic.APIConnectionError) as e:
-            if attempt < max_retries:
-                print(f"[Avertissement] Erreur API Anthropic ({e}). Retry dans 2 secondes...", file=sys.stderr)
-                time.sleep(2)
-            else:
-                print(f"[Erreur] Échec de l'appel API Anthropic après retry : {e}", file=sys.stderr)
-                sys.exit(1)
-
-    if resp is None:
+    # The 6 sections are a contract: a truncated report must fail, not ship.
+    missing = validate_sections(texte)
+    if missing:
+        print(f"[Erreur] Rapport incomplet, sections manquantes : {', '.join(missing)}",
+              file=sys.stderr)
         sys.exit(1)
 
-    texte = "".join(b.text for b in resp.content if b.type == "text")
+    md_path = f"{args.out}.md"
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write(f"# Rapport de Décision — Murs d'Options | {date_str}\n\n")
+        f.write(texte)
+    print(f"[ok] Rapport Markdown écrit dans {md_path}")
 
-    try:
-        with open(args.out, "w", encoding="utf-8") as f:
-            f.write(texte)
-    except Exception as e:
-        print(f"[Erreur] Impossible d'écrire dans '{args.out}': {e}", file=sys.stderr)
+    n_retained = _count_retained(texte)
+    subtitle = (f"Pipeline OPTIONCHART v5 · décision sur les murs actions, modulée par le "
+                f"sentiment ETF · {len(shortlist_df)} tickers analysés, "
+                f"{n_retained} position(s) retenue(s) · {date_str}")
+    render_pdf(texte, f"{args.out}.pdf", date_str=date_str, subtitle=subtitle)
 
-    print(texte)
-    print(f"\n[OK] Rapport écrit dans {args.out}")
-    print(f"[Tokens] in={resp.usage.input_tokens} out={resp.usage.output_tokens}")
+
+def _count_retained(md_text):
+    """Count the '### TICKER — Cas N' sub-sections of section 3."""
+    for title, body in split_sections(md_text):
+        if "positions retenues" in strip_accents(title):
+            return len(re.findall(r"^###\s+\S+\s+[—-]\s*Cas", body, re.MULTILINE))
+    return 0
 
 
 if __name__ == "__main__":

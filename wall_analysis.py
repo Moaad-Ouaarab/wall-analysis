@@ -3,29 +3,31 @@ wall_analysis.py — Option Charts Wall & Flow Analysis Engine v5
 Synchronized with SAS PROC SQL reference implementation (proc_v5.sql).
 """
 
-import glob
 import math
 import os
 import re
-import sys
 import time
 from datetime import date, timedelta
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import requests
 from dotenv import load_dotenv
 from openpyxl import load_workbook
-from openpyxl.styles import Font
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+
+import paths
 
 load_dotenv()
 
-# Global parameters and threshold constants matching Module 0 of proq2.sql v4.
-DOWNLOADS_DIR       = "optioncharts_downloads"
-MARKET_CAP_FILE     = "market_cap.csv"
-OUTPUT_XLSX         = "wall_analysis_output.xlsx"
-HISTORY_FILE        = "wall_history.csv"
+# Global parameters and threshold constants matching Module 0 of proc_v5.sql.
+# File locations live in paths.py — see that module for the outputs/ layout.
+DOWNLOADS_DIR       = paths.DOWNLOADS_DIR
+MARKET_CAP_FILE     = paths.MARKET_CAP_CSV
+OUTPUT_XLSX         = paths.WALL_XLSX
+HISTORY_FILE        = paths.WALL_HISTORY_CSV
+SHORTLIST_CSV       = paths.SHORTLIST_CSV
 
 MIN_PREMIUM         = 100_000
 MAX_DTE             = 60
@@ -92,11 +94,12 @@ def select_cols(df, cols):
     return df.reindex(columns=cols)
 
 
-def latest_file(basename):
-    matches = sorted(glob.glob(os.path.join(DOWNLOADS_DIR, f"{basename}.csv")))
-    if not matches:
+def input_file(basename):
+    """Resolve an input CSV in the downloads folder, or fail loudly."""
+    path = os.path.join(DOWNLOADS_DIR, f"{basename}.csv")
+    if not os.path.exists(path):
         raise FileNotFoundError(f"No file matching '{basename}.csv' in {DOWNLOADS_DIR}")
-    return matches[-1]
+    return path
 
 
 def norm_cdf(x):
@@ -209,7 +212,7 @@ def fetch_max_pain(ticker, exp_date, session):
                 break
 
     if not row_html:
-        debug_path = os.path.join(os.getcwd(), f"debug_max_pain_{ticker}.html")
+        debug_path = paths.DEBUG_DIR / f"max_pain_{ticker}.html"
         with open(debug_path, "w", encoding="utf-8") as f:
             f.write(html)
         print(f"[warning] No expiration row found for {ticker} {date_str} (debug saved to {debug_path})")
@@ -245,7 +248,7 @@ def load_inputs():
         "unusual":  "unusual_options_activity_stock_contracts",
         "flow":     "options_flow_stock",
     }
-    dfs = {k: strip_columns(pd.read_csv(latest_file(v), on_bad_lines="skip")) for k, v in names.items()}
+    dfs = {k: strip_columns(pd.read_csv(input_file(v), on_bad_lines="skip")) for k, v in names.items()}
     if os.path.exists(MARKET_CAP_FILE):
         cap_df = strip_columns(pd.read_csv(MARKET_CAP_FILE, on_bad_lines="skip"))
     else:
@@ -675,18 +678,6 @@ def build_flow_scored(flow_sided, wall_verdict):
     return flow_sided.merge(v, on="ticker", how="left")
 
 
-def choose_output_path(path):
-    if not os.path.exists(path):
-        return path
-    base, ext = os.path.splitext(path)
-    candidate = f"{base}_new{ext}"
-    counter = 2
-    while os.path.exists(candidate):
-        candidate = f"{base}_new{counter}{ext}"
-        counter += 1
-    return candidate
-
-
 def apply_formatting(path, wall_verdict_cols, flow_scored_cols):
     wb = load_workbook(path)
     numeric_fields = set([
@@ -697,30 +688,131 @@ def apply_formatting(path, wall_verdict_cols, flow_scored_cols):
         "time_value", "implied_volatility_30d", "iv_rank", "underlying_price", "strike", "bid_at_execution", "ask_at_execution", "ticker_oi",
         "Strike", "DTE", "Dist EM", "N att", "N def", "Flux attaque", "Flux defense", "Ratio", "% att",
         "Underlying Price", "Max Pain", "P(Touch)", "Ratio Pilote", "N Flux", "Flux Total", "z_wall", "portee_dispo", "p_touch",
+        "signal_id", "dte", "total_size", "wall_dte", "wall_score", "dist_flux_mur_em", "poids_flux", "val_attaque", "val_defense",
+        "ctr_attaque", "ctr_defense", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense", "ratio_pilote", "p_touch",
+        "N gamma",
     ])
     date_fields = {"wall_exp", "expiration_date"}
 
+    sheet_meta = {
+        "Shortlist_Actionable": {
+            "title": "Shortlist Actionable",
+            "desc": "Signaux actionables : setups avec P(Touch) >= 60%, flux qualifie >= $2M, et scenario identifie."
+        },
+        "Wall_Verdict": {
+            "title": "Wall Verdict",
+            "desc": "Vue diagnostique complete par ticker : mur selectionne, ratios, verdict et metriques GEX v5."
+        },
+        "Flow_Scored": {
+            "title": "Flow Scored",
+            "desc": "Detail flux par flux enrichi des metriques mur, camp, canal et verdict agrege."
+        }
+    }
+
+    # Styles reutilisables
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
+    header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    title_font = Font(name="Arial", bold=True, size=14)
+    desc_font = Font(name="Arial", italic=True, size=10)
+    data_font = Font(name="Arial", size=10)
+    data_alignment = Alignment(vertical="center", wrap_text=True)
+    thin_border = Border(
+        left=Side(style='thin'), right=Side(style='thin'),
+        top=Side(style='thin'), bottom=Side(style='thin')
+    )
+
     for ws in wb.worksheets:
-        if ws.max_row > 1:
-            for row_idx in range(2, ws.max_row + 1):
-                for col_idx in range(1, ws.max_column + 1):
-                    cell = ws.cell(row=row_idx, column=col_idx)
-                    if row_idx == 2:
-                        header = ws.cell(row=1, column=col_idx).value
-                        if header in date_fields:
-                            cell.number_format = "yyyy-mm-dd"
-                        elif header in numeric_fields:
-                            cell.number_format = "#,##0.########"
-                    cell.font = Font(name="Arial")
-            for cell in ws[1]:
-                cell.font = Font(name="Arial", bold=True)
-            ws.freeze_panes = "B2"
+        meta = sheet_meta.get(ws.title, {"title": ws.title, "desc": ""})
+        last_col = ws.max_column
+
+        # 1) Inserer 3 lignes vides en haut pour titre + description
+        ws.insert_rows(1, 3)
+
+        # Ligne 1 : Titre
+        ws.cell(row=1, column=1, value=meta["title"])
+        ws.cell(row=1, column=1).font = title_font
+        ws.cell(row=1, column=1).alignment = Alignment(vertical="center")
+
+        # Ligne 3 : Description
+        ws.cell(row=3, column=1, value=meta["desc"])
+        ws.cell(row=3, column=1).font = desc_font
+        ws.cell(row=3, column=1).alignment = Alignment(vertical="center", wrap_text=True)
+
+        # Fusion sur toute la largeur du tableau
+        if last_col > 1:
+            ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
+            ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=last_col)
+
+        # Hauteurs des lignes d'introduction
+        ws.row_dimensions[1].height = 25
+        ws.row_dimensions[2].height = 12
+        ws.row_dimensions[3].height = 20
+
+        header_row = 4
+
+        # 2) En-tetes (ligne 4 apres insertion)
+        for col_idx in range(1, last_col + 1):
+            cell = ws.cell(row=header_row, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = header_alignment
+            cell.border = thin_border
+
+        # 3) Donnees (ligne 5 et suivantes)
+        for row_idx in range(header_row + 1, ws.max_row + 1):
+            for col_idx in range(1, last_col + 1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                cell.font = data_font
+                cell.alignment = data_alignment
+                cell.border = thin_border
+
+                header = ws.cell(row=header_row, column=col_idx).value
+                if header in date_fields:
+                    cell.number_format = "yyyy-mm-dd"
+                elif header in numeric_fields:
+                    cell.number_format = "#,##0.########"
+
+        # 4) Ajustement auto des largeurs de colonnes
+        for col_idx in range(1, last_col + 1):
+            col_letter = get_column_letter(col_idx)
+            max_length = 0
+            for row_idx in range(1, ws.max_row + 1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                if cell.value:
+                    cell_len = len(str(cell.value))
+                    if cell_len > max_length:
+                        max_length = cell_len
+            adjusted_width = min(max_length + 2, 60)
+            if adjusted_width < 8:
+                adjusted_width = 8
+            ws.column_dimensions[col_letter].width = adjusted_width
+
+        # 5) Ajustement auto des hauteurs de lignes
+        ws.row_dimensions[header_row].height = 30
+        for row_idx in range(header_row + 1, ws.max_row + 1):
+            max_lines = 1
+            for col_idx in range(1, last_col + 1):
+                cell = ws.cell(row=row_idx, column=col_idx)
+                if cell.value:
+                    text_len = len(str(cell.value))
+                    col_width = ws.column_dimensions[get_column_letter(col_idx)].width
+                    if col_width and col_width > 0:
+                        lines_needed = max(1, int(text_len / (col_width * 1.8)) + 1)
+                        if lines_needed > max_lines:
+                            max_lines = lines_needed
+            ws.row_dimensions[row_idx].height = max(15, min(max_lines * 14, 100))
+
+        # 6) Freeze panes & auto-filter
+        ws.freeze_panes = f"B{header_row + 1}"
         ws.auto_filter.ref = ws.dimensions
+
     wb.save(path)
 
 
 # Module 5bis.5: Exports formatted verdict and scored flow tables to Excel and updates historical records.
 def main():
+    paths.ensure_outputs()
     ticker_df, contract_df, oi_df, high_iv_df, low_iv_df, unusual_df, flow_df, cap_df = load_inputs()
 
     walls_df        = build_walls(oi_df, ticker_df)
@@ -839,7 +931,7 @@ def main():
         try:
             os.remove(output_path)
         except PermissionError:
-            output_path = choose_output_path(OUTPUT_XLSX)
+            output_path = paths.choose_output_path(OUTPUT_XLSX)
             print(f"[warning] {OUTPUT_XLSX} is locked. Writing to {output_path} instead.")
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
@@ -848,7 +940,11 @@ def main():
         flow_scored_out.to_excel(writer, sheet_name="Flow_Scored", index=False)
 
     apply_formatting(output_path, list(wall_verdict_out.columns), flow_scored_cols)
-    print(f"[ok] Wrote {output_path}")
+    print(f"[ok] Wrote {paths.relative(output_path)}")
+
+    # Export Shortlist_Actionable as standalone CSV for downstream LLM ingestion
+    shortlist_out.to_csv(SHORTLIST_CSV, index=False, sep=";", decimal=",")
+    print(f"[ok] Wrote {paths.relative(SHORTLIST_CSV)}")
 
     # Phase 8 — History file schema (v5 columns appended; past rows will show NaN for these)
     history_cols = [
@@ -861,6 +957,7 @@ def main():
         # v5 new history columns
         "wall_franchi", "gex_net", "gex_net_mur", "gex_brut", "n_dlr_long", "n_dlr_short",
         "gex_ratio", "regime_gamma", "wall_regime", "scenario", "n_gam_qualifie",
+        "annualized_vol",
     ]
     history_row = select_cols(wall_verdict, history_cols)
     history_row["signal_date"]   = date.today() - timedelta(days=1)
@@ -878,7 +975,7 @@ def main():
     else:
         history = history_row
     history.to_csv(HISTORY_FILE, index=False)
-    print(f"[ok] Appended {len(history_row)} row(s) to {HISTORY_FILE}")
+    print(f"[ok] Appended {len(history_row)} row(s) to {paths.relative(HISTORY_FILE)}")
 
     return wall_verdict_out, flow_scored_out, shortlist_out
 

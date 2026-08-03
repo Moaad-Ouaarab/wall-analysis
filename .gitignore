@@ -1,18 +1,43 @@
+# --- Environnement ---------------------------------------------------------
 .venv/
 __pycache__/
 .ipynb_checkpoints/
+~$*
+.env
+
+# --- Entrees telechargees (regenerees a chaque run) ------------------------
 optioncharts_downloads/
 optioncharts_etf_downloads/
+
+# --- Materiel de reference volumineux --------------------------------------
 proc*.sql
 proq2.sql
-.env
-market_cap_downloader.py
-*wall_analysis_output*
-macro_aggregated.csv
-macro_composite.csv
-rapport.md
-*wall_history*
-~$*
+*.sql
+skill_extracted/
+*.skill
+
+# --- Notes de travail locales ----------------------------------------------
 CONTEXT.md
-debug_*.html
-wall_history.csv
+.clinerules
+
+# --- Artefacts generes ------------------------------------------------------
+# On ignore le contenu de outputs/ plutot que le dossier lui-meme : git ne sait
+# pas re-inclure un fichier dont le dossier parent est exclu, donc « outputs/ »
+# rendrait la negation plus bas sans effet.
+/outputs/*
+/archive/outputs/*
+
+# Filet de securite : un artefact ecrit par erreur a la racine reste ignore.
+*.csv
+*.xlsx
+*.pdf
+
+# --- Exceptions (en dernier : la derniere regle qui matche l'emporte) -------
+# Les historiques cumules sont la trace de validation jour apres jour : ils
+# doivent etre versionnes, contrairement au reste des sorties regenerables.
+/outputs/*_history.csv
+!/outputs/wall_history.csv
+# Entree versionnee, consommee par wall_analysis.py.
+market_cap.csv
+# Document de reference pour la mise en page du PDF de decision.
+analyse_murs_options.pdf

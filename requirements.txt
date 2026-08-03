@@ -3,6 +3,7 @@ pandas
 numpy
 openpyxl
 python-dotenv
-dotenv
 anthropic>=0.40
 tabulate
+reportlab
+yfinance
