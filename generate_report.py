@@ -213,13 +213,14 @@ Clé de lecture des indicateurs :
 Horizons : COURT (0-5 DTE), MOYEN (6-20), LONG (21-60).
 
 Pour CHAQUE horizon, établir :
-1. Direction : bullish / bearish / neutral — fondée sur net_flow, put_call_value, skew et
-   leur concordance rapportée à n_signaux_dispo.
+1. Direction : bullish / bearish / neutral. Neutral PAR DÉFAUT ; bullish/bearish uniquement si
+   concordance ≥ 2 ET net_flow au-delà de ±0.10 — jamais de conclusion allant contre son propre
+   net_flow.
 2. Position dealer : long gamma / short gamma / neutre — lue sur gex_ratio SEULEMENT.
    Ne jamais confondre ces deux axes : la direction dit où va le flux, le gamma dit si le
    marché est ancré ou amplifié.
 3. Justification narrative : 1-2 phrases citant les chiffres qui portent la conclusion.
-4. Effet sur les positions du jour : quels tickers actions relèvent de cet horizon
+4. Effet sur les positions du jour : quels tickers actions retenus relèvent de cet horizon
    (via leur wall_dte) et dans quel sens leur taille est modulée.
 
 Divergence SPY / QQQ : deux lignes par horizon. Si elles divergent, retenir celle du ticker
@@ -234,25 +235,30 @@ Colonnes attendues : ticker, spot, wall_type (PUT_WALL/CALL_WALL), wall_strike, 
 wall_dte, norm_dist_wall, p_touch, ratio_pilote, canal_pilote, scenario, regime_gamma, conviction, flow_total_qualifie.
 
 Filtres de fiabilité à appliquer AVANT toute recommandation :
-1. p_touch < 0.60 → ticker hors jeu. Mentionner en une ligne dans les exclusions.
-2. regime_gamma = NEUTRE ou ND → pas de position (aucune force identifiable).
-3. Contradiction ratio/gamma : ratio ≥ 2.0 avec gamma LONG, ou ratio ≤ 0.5 avec gamma SHORT
+0. Si p_touch absent mais norm_dist_wall et wall_dte présents → reconstruire :
+   p_touch = 2 × Φ(−z), z = norm_dist_wall / √(0.6904 × wall_dte)
+1. wall_dte < 5 → exclusion « horizon non exécutable » : aucune structure de la matrice
+   n'est jouable sous 5 jours.
+2. p_touch < 0.60 → ticker hors jeu. Mentionner en une ligne dans les exclusions.
+3. regime_gamma = NEUTRE ou ND → pas de position (aucune force identifiable).
+4. Contradiction ratio/gamma : ratio ≥ 2.0 avec gamma LONG, ou ratio ≤ 0.5 avec gamma SHORT
    → EXCLUSION, sans exception. Le canal (GAMMA ou DOLLAR) n'entre PAS dans cette règle et ne
    constitue jamais un repli.
-4. Ratio extrême (≥ 8 ou = 99) : avertir que le ratio peut reposer sur 1-2 gros trades.
-5. flow_total_qualifie < 2 000 000 → signal non crédible. (Sauf si la table est déjà pré-filtrée.)
-6. Si p_touch absent mais norm_dist_wall et wall_dte présents → reconstruire :
-   p_touch = 2 × Φ(−z), z = norm_dist_wall / √(0.6904 × wall_dte)
+5. Ratio extrême (≥ 8 ou = 99) : avertir que le ratio peut reposer sur 1-2 gros trades.
+6. flow_total_qualifie < 2 000 000 → signal non crédible. (Sauf si la table est déjà pré-filtrée.)
 
 Lecture des tickers retenus :
-Sur un ticker retenu (donc sans contradiction au filtre 3), si canal_pilote = DOLLAR : lire la
+Sur un ticker retenu (donc sans contradiction au filtre 4), si canal_pilote = DOLLAR : lire la
 direction sur regime_gamma, jamais sur le ratio. Le ratio dollar mélange deux conventions
 inversées.
 
 Contrôle de cohérence :
 - Reconstruire le mouvement journalier implicite : expected_move_1d = |spot − wall_strike| / norm_dist_wall
 - Convertir en vol annualisée : vol_ann = (expected_move_1d / spot) × √252 × 100
-- Vol nettement supérieure à la normale → signaler prime d'événement potentielle (p_touch surestimé).
+- Vol nettement supérieure à la normale (repère approximatif, NON SOURCÉ — à qualifier comme tel) :
+  prime d'événement suspectée → la position devient CONDITIONNELLE, réduire d'un cran de TAILLE et
+  exiger la vérification préalable de la vol réelle et du calendrier avant d'entrer. Jamais de
+  taille PLEINE sur une vol anormale.
 
 === ÉTAPE 2 — ROUTER CHAQUE TICKER DANS LA MATRICE ===
 Clé de routage : wall_regime × wall_type × regime_gamma (LONG/LONG_FORT = LONG, SHORT/SHORT_FORT = SHORT)
@@ -268,10 +274,16 @@ Clé de routage : wall_regime × wall_type × regime_gamma (LONG/LONG_FORT = LON
 | FRANCHI | CALL_WALL | LONG | 7 | Attendre le repli et acheter au mur ; ou cash-secured put |
 | FRANCHI | CALL_WALL | SHORT | 8 | Aucune position — pas d'ancrage |
 
-Dimensionnement par conviction :
-- FORTE = taille pleine
-- MOYENNE = demi-taille
-- FAIBLE = abstention
+Si un ticker admet plusieurs voies de résolution valides en même temps (ex : ratio_pilote qui
+retombe sous le seuil de contradiction ET regime_gamma qui bascule simultanément), router
+chacune séparément dans la matrice plutôt que d'arbitrer entre elles — elles peuvent mener à
+des cas de sens opposés (ratio qui retombe → cas 1 haussier ; gamma qui bascule → cas 2 baissier).
+
+TAILLES (échelle unique, distincte du vocabulaire de conviction) : PLEINE / DEMIE / QUART /
+ABSTENTION. Dimensionnement de départ par conviction : FORTE → PLEINE, MOYENNE → DEMIE,
+FAIBLE → ABSTENTION (aucune position). Une modulation (Étape 3) descend toujours d'UN SEUL
+cran sur cette échelle (PLEINE → DEMIE, DEMIE → QUART) — jamais exprimée en vocabulaire de
+conviction.
 
 Fiches de chaque cas :
 CAS 1 : Support tient. Bull put spread : vendre put au mur + acheter put plus bas.
@@ -294,9 +306,9 @@ Pour chaque position retenue :
    - VENTE de prime : cas 1, 3, 5, 7
    - ACHAT de prime : cas 2, 4
 3. Appliquer la règle, fondée sur la position dealer de l'horizon (gex_ratio) :
-   - Vente de prime + marché instable (dealers SHORT gamma) → réduire d'un cran
-     (FORTE → MOYENNE, MOYENNE → FAIBLE)
-   - Achat de prime + marché ancré (dealers LONG gamma) → réduire d'un cran
+   - Vente de prime + marché instable (dealers SHORT gamma) → réduire d'un cran de TAILLE
+     (PLEINE → DEMIE, DEMIE → QUART)
+   - Achat de prime + marché ancré (dealers LONG gamma) → réduire d'un cran de TAILLE
    - Tous les autres cas (y compris gamma neutre) → taille inchangée
 4. Bucket peu fiable sur cet horizon → aucune modulation, et le dire.
 5. Si toutes les positions sont de la même famille → signaler la corrélation.
@@ -325,10 +337,11 @@ Colonne Position (terme technique) — LA COLONNE LA PLUS IMPORTANTE DU RAPPORT 
 limiter au nom de la stratégie. Donner la position exacte et actionnable en 1 à 3 phrases
 claires (jamais un paragraphe) : nom de la stratégie, strikes précis, échéance (DTE ou date),
 et sens d'entrée. Ex : « Bull put spread : vendre le put 450 (mur), acheter le put 440,
-échéance ~21 DTE. Entrée au marché, taille pleine. »
+échéance ~21 DTE. Entrée au marché, taille PLEINE. »
 Les tickers écartés figurent avec « Aucune » en Position, « — » en Cas/Sens/Taille, et la
 raison en un mot en Point d'attention. Colonne Sens : `Haussier`, `Baissier`,
-`Haussier borné`, `Baissier borné` ou `—`.
+`Haussier borné`, `Baissier borné` ou `—`. Colonne Taille : `PLEINE`, `DEMIE`, `QUART` ou
+`ABSTENTION`.
 Sous le tableau, une ligne en italique (*...*) : combien de positions retenues sur combien
 de tickers analysés, et le fait marquant du run.
 
