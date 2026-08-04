@@ -4,6 +4,7 @@ numpy
 openpyxl
 python-dotenv
 anthropic>=0.40
+groq
 tabulate
 reportlab
 yfinance

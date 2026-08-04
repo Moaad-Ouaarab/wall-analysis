@@ -43,6 +43,10 @@ service entry point: it wraps `run_pipeline.py` with a 3-attempt retry policy
 and owns all Telegram notification; `run_pipeline.py` itself stays
 Telegram-agnostic and single-attempt, exactly as when run by hand.
 
+For a Windows host instead, `run_watchers.exe` (built from `bootstrap.py`) is
+a self-contained launcher that creates `.venv`, installs `requirements.txt`,
+and runs `run_production.py` — see `WINDOWS.md`.
+
 ## Setup
 
 1. **Clone the repository** (or download the files).

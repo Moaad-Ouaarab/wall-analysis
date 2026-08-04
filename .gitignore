@@ -21,6 +21,12 @@ skill_extracted/
 CONTEXT.md
 .clinerules
 
+# --- Artefacts de build de run_watchers.exe (PyInstaller) -------------------
+# bootstrap.py est la source versionnee ; l'exe se reconstruit avec :
+#   pyinstaller --onefile --console --name run_watchers --distpath . --workpath build --specpath build bootstrap.py
+build/
+*.spec
+
 # --- Artefacts generes ------------------------------------------------------
 # On ignore le contenu de outputs/ plutot que le dossier lui-meme : git ne sait
 # pas re-inclure un fichier dont le dossier parent est exclu, donc « outputs/ »
