@@ -32,6 +32,16 @@ import time
 import paths
 import telegram_notifier
 
+# Meme raison que le PYTHONIOENCODING passe au sous-processus plus bas : des que
+# ce script tourne avec un stdout qui n'est pas une vraie console (pipe, fichier,
+# journal systemd), Windows retombe sur le codepage ANSI local pour ses propres
+# print() — ce qui plante sur les caracteres hors cp1252 (ex : '→') que ce
+# script relaie tel quel depuis la sortie du pipeline. reconfigure() est un
+# no-op inoffensif la ou stdout est deja UTF-8 (Linux, console UTF-8 recente).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 MAX_ATTEMPTS = 3
 RETRY_WAIT_S = 5 * 60
 ATTEMPT_TIMEOUT_S = 10 * 60
@@ -71,8 +81,17 @@ def _run_attempt(cmd, cwd, timeout_s):
     Retourne (code_retour, sortie_complete). code_retour vaut 1 en cas de
     dépassement de délai (le process est alors tué).
     """
+    # PYTHONIOENCODING force l'UTF-8 pour ce sous-processus (et, par heritage
+    # d'environnement, pour tout ce qu'il lance a son tour : macro_sentiment_summary.py,
+    # wall_analysis.py, generate_report.py). Sans ca, des qu'un stdout Python n'est
+    # plus attache a une vraie console (cas d'un pipe, ici) Windows retombe sur le
+    # codepage ANSI local (cp1252) pour encoder la sortie, qui n'a pas de caracteres
+    # comme '→' — print() leve alors une UnicodeEncodeError et fait echouer l'etape.
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.Popen(
-        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
     )
     q = queue.Queue()
     reader = threading.Thread(target=_stream_reader, args=(proc.stdout, q), daemon=True)
