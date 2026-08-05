@@ -18,6 +18,8 @@ d'appels. Couverture :
   T8  _format_exc : corps de reponse HTTP expose (distingue un vrai refus
       Telegram d'une page de blocage reseau), tronque au-dela de 300
       caracteres, cause chainee exposee en l'absence de reponse HTTP
+  T9  limite de debit (429) : un seul retry en respectant retry_after,
+      fichier rembobine avant la relance, notify_success espace ses envois
 """
 
 import sys
@@ -30,8 +32,12 @@ import telegram_notifier as tn
 
 
 class _FakeResponse:
-    def __init__(self, status_code=200):
+    def __init__(self, status_code=200, json_body=None):
         self.status_code = status_code
+        self._json_body = json_body if json_body is not None else {}
+
+    def json(self):
+        return self._json_body
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -39,23 +45,49 @@ class _FakeResponse:
 
 
 class _FakePost:
-    """Remplace requests.post : enregistre chaque appel, rejoue une reponse/exception."""
+    """
+    Remplace requests.post : enregistre chaque appel, rejoue une
+    reponse/exception. `responses` : sequence consommee un appel a la fois
+    (pour simuler un 429 suivi d'un succes au retry) ; une fois epuisee, on
+    retombe sur `status_code` pour les appels suivants.
+    """
 
-    def __init__(self, raise_exc=None, status_code=200):
+    def __init__(self, raise_exc=None, status_code=200, responses=None):
         self.calls = []
         self.raise_exc = raise_exc
         self.status_code = status_code
+        self._responses = list(responses) if responses is not None else None
 
     def __call__(self, url, data=None, files=None, timeout=None):
+        # requests lit reellement le contenu du fichier au moment de l'appel
+        # pour construire le corps multipart ; on fait pareil ici (au lieu de
+        # garder une reference brute au File object) pour que la verification
+        # du seek(0) avant retry soit sur du contenu reellement lu, pas sur un
+        # handle qui sera ferme (et illisible) une fois send_document revenu.
+        if files:
+            files = {k: (name, f.read()) for k, (name, f) in files.items()}
         self.calls.append({"url": url, "data": data, "files": files, "timeout": timeout})
         if self.raise_exc:
             raise self.raise_exc
+        if self._responses:
+            return self._responses.pop(0)
         return _FakeResponse(self.status_code)
+
+
+class _FakeSleep:
+    """Remplace time.sleep : enregistre les delais demandes sans jamais bloquer le test."""
+
+    def __init__(self):
+        self.waits = []
+
+    def __call__(self, seconds):
+        self.waits.append(seconds)
 
 
 def run_tests():
     results = Results("Tests telegram_notifier.py")
     original_post = tn.requests.post
+    original_sleep = tn.time.sleep
     original_token = tn.BOT_TOKEN
     original_chat = tn.CHAT_ID
     original_admin = tn.ADMIN_CHAT_ID
@@ -65,6 +97,8 @@ def run_tests():
         tn.BOT_TOKEN = "test-token"
         tn.CHAT_ID = "-100111"
         tn.ADMIN_CHAT_ID = "222333"
+        fake_sleep = _FakeSleep()
+        tn.time.sleep = fake_sleep  # jamais de vraie attente pendant les tests
 
         # --- T1 : send_message, URL/payload, troncature -------------------
         results.section("T1 - send_message")
@@ -152,6 +186,7 @@ def run_tests():
 
             fake = _FakePost()
             tn.requests.post = fake
+            fake_sleep.waits.clear()
             tn.notify_success(caption_extra="Téléchargement ETF échoué — poursuite avec CSV existants.")
             results.check("un envoi par livrable", len(fake.calls) == 3, f"{len(fake.calls)} appel(s)")
             results.check(
@@ -161,6 +196,11 @@ def run_tests():
             results.check(
                 "avertissement non-fatal inclus dans la caption",
                 all("Téléchargement ETF échoué" in c["data"]["caption"] for c in fake.calls),
+            )
+            results.check(
+                "envois espaces (2 pauses pour 3 fichiers, jamais avant le premier)",
+                fake_sleep.waits == [tn.RATE_LIMIT_PACING_S, tn.RATE_LIMIT_PACING_S],
+                fake_sleep.waits,
             )
 
         # --- T7 : notify_failure ------------------------------------------
@@ -233,10 +273,57 @@ def run_tests():
             results.check("pas de reponse/cause -> message inchange",
                           formatted == "erreur simple, sans cause", formatted)
 
+        # --- T9 : limite de debit (429) -------------------------------------
+        results.section("T9 - limite de débit (429)")
+
+        # send_message : 429 puis succes au retry, en respectant retry_after.
+        fake_sleep.waits.clear()
+        fake = _FakePost(responses=[
+            _FakeResponse(429, {"parameters": {"retry_after": 7}}),
+            _FakeResponse(200),
+        ])
+        tn.requests.post = fake
+        ok = tn.send_message("-100111", "bonjour")
+        results.check("send_message : succès après un seul retry", ok is True)
+        results.check("send_message : deux requêtes émises", len(fake.calls) == 2, len(fake.calls))
+        results.check("send_message : attente = retry_after du serveur", fake_sleep.waits == [7],
+                      fake_sleep.waits)
+
+        # send_document : meme scenario, le fichier doit etre rembobine avant le retry
+        # (le premier essai consomme le flux ; sans seek(0) le retry enverrait un fichier vide).
+        fake_sleep.waits.clear()
+        fake = _FakePost(responses=[
+            _FakeResponse(429, {"parameters": {"retry_after": 2}}),
+            _FakeResponse(200),
+        ])
+        tn.requests.post = fake
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "decision.pdf"
+            p.write_bytes(b"contenu-pdf-factice")
+            ok = tn.send_document("-100111", p)
+        results.check("send_document : succès après un seul retry", ok is True)
+        results.check("send_document : deux requêtes émises", len(fake.calls) == 2, len(fake.calls))
+        results.check("send_document : attente = retry_after du serveur", fake_sleep.waits == [2],
+                      fake_sleep.waits)
+        results.check(
+            "send_document : fichier rembobiné avant le retry (contenu complet, pas vide)",
+            fake.calls[1]["files"]["document"][1] == b"contenu-pdf-factice",
+            fake.calls[1]["files"]["document"][1],
+        )
+
+        # 429 persistant : un seul retry tente, pas de boucle infinie.
+        fake_sleep.waits.clear()
+        fake = _FakePost(status_code=429, responses=[_FakeResponse(429, {})])
+        tn.requests.post = fake
+        ok = tn.send_message("-100111", "bonjour")
+        results.check("429 persistant : abandon après un seul retry (pas de boucle)", ok is False)
+        results.check("429 persistant : exactement deux requêtes", len(fake.calls) == 2, len(fake.calls))
+
     except Exception as e:  # pragma: no cover - filet de securite du runner
         results.fail("exécution des tests", e)
     finally:
         tn.requests.post = original_post
+        tn.time.sleep = original_sleep
         tn.BOT_TOKEN = original_token
         tn.CHAT_ID = original_chat
         tn.ADMIN_CHAT_ID = original_admin

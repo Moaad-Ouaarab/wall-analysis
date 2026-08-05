@@ -14,6 +14,7 @@ transactionnelle du pipeline.
 
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,11 @@ ADMIN_CHAT_ID = os.environ.get("TELEGRAM_ADMIN_CHAT_ID", "")
 API_BASE = "https://api.telegram.org"
 TELEGRAM_MESSAGE_LIMIT = 4096
 REQUEST_TIMEOUT_S = 30
+# Espacement entre envois successifs vers le meme chat (notify_success en
+# enchaine 3 en rafale) : Telegram documente au plus ~1 message/s par chat,
+# et une rafale peut declencher son flood control meme sous ce seuil.
+RATE_LIMIT_PACING_S = 1.5
+RATE_LIMIT_DEFAULT_WAIT_S = 3
 
 # Livrables envoyes au groupe sur un run reussi.
 SUCCESS_FILES = [paths.DECISION_PDF, paths.WALL_XLSX, paths.MACRO_DETAIL_XLSX]
@@ -67,17 +73,28 @@ def _format_exc(e):
     return f"{e} — cause : {cause!r}" if cause else str(e)
 
 
+def _rate_limit_wait(resp):
+    """Extraire retry_after du corps JSON d'une reponse 429 Telegram, sinon un defaut raisonnable."""
+    try:
+        return resp.json().get("parameters", {}).get("retry_after", RATE_LIMIT_DEFAULT_WAIT_S)
+    except ValueError:
+        return RATE_LIMIT_DEFAULT_WAIT_S
+
+
 def send_message(chat_id, text):
     """Envoyer un message texte. Retourne True en cas de succes, False sinon."""
     if not BOT_TOKEN or not chat_id:
         print("[telegram] BOT_TOKEN ou chat_id manquant — message non envoyé.", file=sys.stderr)
         return False
+    url = f"{API_BASE}/bot{BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": chat_id, "text": _truncate(text)}
     try:
-        resp = requests.post(
-            f"{API_BASE}/bot{BOT_TOKEN}/sendMessage",
-            data={"chat_id": chat_id, "text": _truncate(text)},
-            timeout=REQUEST_TIMEOUT_S,
-        )
+        resp = requests.post(url, data=payload, timeout=REQUEST_TIMEOUT_S)
+        if resp.status_code == 429:
+            wait = _rate_limit_wait(resp)
+            print(f"[telegram] Limite de débit (429) — nouvelle tentative dans {wait}s...", file=sys.stderr)
+            time.sleep(wait)
+            resp = requests.post(url, data=payload, timeout=REQUEST_TIMEOUT_S)
         resp.raise_for_status()
         return True
     except Exception as e:
@@ -94,17 +111,20 @@ def send_document(chat_id, path, caption=None):
     if not path.exists():
         print(f"[telegram] Fichier introuvable, envoi ignoré : {paths.relative(path)}", file=sys.stderr)
         return False
+    url = f"{API_BASE}/bot{BOT_TOKEN}/sendDocument"
+    data = {"chat_id": chat_id}
+    if caption:
+        data["caption"] = _truncate(caption, limit=1024)
     try:
         with open(path, "rb") as f:
-            data = {"chat_id": chat_id}
-            if caption:
-                data["caption"] = _truncate(caption, limit=1024)
-            resp = requests.post(
-                f"{API_BASE}/bot{BOT_TOKEN}/sendDocument",
-                data=data,
-                files={"document": (path.name, f)},
-                timeout=REQUEST_TIMEOUT_S,
-            )
+            resp = requests.post(url, data=data, files={"document": (path.name, f)}, timeout=REQUEST_TIMEOUT_S)
+            if resp.status_code == 429:
+                wait = _rate_limit_wait(resp)
+                print(f"[telegram] Limite de débit (429) sur '{path.name}' — nouvelle tentative dans {wait}s...",
+                      file=sys.stderr)
+                time.sleep(wait)
+                f.seek(0)  # le premier essai a deja consomme le flux : le rembobiner avant de rejouer
+                resp = requests.post(url, data=data, files={"document": (path.name, f)}, timeout=REQUEST_TIMEOUT_S)
         resp.raise_for_status()
         return True
     except Exception as e:
@@ -133,7 +153,9 @@ def notify_success(caption_extra=""):
         caption += f"\n⚠️ {caption_extra}"
 
     sent_any = False
-    for path in SUCCESS_FILES:
+    for i, path in enumerate(SUCCESS_FILES):
+        if i > 0:
+            time.sleep(RATE_LIMIT_PACING_S)
         if send_document(CHAT_ID, path, caption=caption):
             sent_any = True
 
