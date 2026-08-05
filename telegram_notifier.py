@@ -43,6 +43,30 @@ def _truncate(text, limit=TELEGRAM_MESSAGE_LIMIT):
     return text[: limit - len(marker)] + marker
 
 
+def _format_exc(e):
+    """
+    str(e) seul ne dit pas QUI a repondu ni pourquoi :
+      - HTTPError (raise_for_status) : "403 Client Error: Forbidden for
+        url: ..." est identique que ce soit un vrai refus de l'API Telegram
+        (JSON avec une description precise, ex: "bot was kicked from the
+        group chat") ou une requete interceptee AVANT Telegram par un filtre
+        reseau d'entreprise (souvent une page de blocage HTML — visuellement
+        evidente, meme tronquee). Le corps de la reponse tranche.
+      - Autre exception (connexion, DNS, TLS...) : la vraie cause transport
+        est chainee dans __cause__, alors que str(e) seul (ex: "Connection
+        error.") ne dit souvent rien.
+    """
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        body = resp.text.strip()
+        if len(body) > 300:
+            body = body[:300] + "…"
+        content_type = resp.headers.get("Content-Type", "?")
+        return f"{e} | Content-Type: {content_type} | corps : {body}"
+    cause = getattr(e, "__cause__", None)
+    return f"{e} — cause : {cause!r}" if cause else str(e)
+
+
 def send_message(chat_id, text):
     """Envoyer un message texte. Retourne True en cas de succes, False sinon."""
     if not BOT_TOKEN or not chat_id:
@@ -57,7 +81,7 @@ def send_message(chat_id, text):
         resp.raise_for_status()
         return True
     except Exception as e:
-        print(f"[telegram] Échec de l'envoi du message : {e}", file=sys.stderr)
+        print(f"[telegram] Échec de l'envoi du message : {_format_exc(e)}", file=sys.stderr)
         return False
 
 
@@ -84,7 +108,7 @@ def send_document(chat_id, path, caption=None):
         resp.raise_for_status()
         return True
     except Exception as e:
-        print(f"[telegram] Échec de l'envoi de '{path.name}' : {e}", file=sys.stderr)
+        print(f"[telegram] Échec de l'envoi de '{path.name}' : {_format_exc(e)}", file=sys.stderr)
         return False
 
 

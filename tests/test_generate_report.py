@@ -13,6 +13,7 @@ Couverture :
   T5 decoupage du Markdown et conversion inline vers reportlab
   T6 rendu PDF
   T7 chaine complete sur les artefacts du jour (ignore s'ils sont absents)
+  T8 _format_exc : cause chainee exposee, message inchange si pas de cause
 """
 
 import os
@@ -30,6 +31,7 @@ from generate_report import (
     BLOCK_LABELS,
     SYSTEM_PROMPT,
     _count_retained,
+    _format_exc,
     build_user_prompt,
     format_macro_for_prompt,
     group_blocks,
@@ -300,6 +302,25 @@ def _run_suite(tmpdir):
     else:
         print("  [info] donnees du jour absentes, test ignore "
               "(lancer macro_sentiment_summary.py et wall_analysis.py)")
+
+    # -- T8 : _format_exc — diagnostic sur erreur reseau ---------------------
+    print("\n--- T8 : _format_exc ---")
+    try:
+        try:
+            raise ConnectionError("getaddrinfo failed")
+        except ConnectionError as inner:
+            raise RuntimeError("Connection error.") from inner
+    except RuntimeError as chained:
+        formatted = _format_exc(chained)
+        check("cause chainee exposee", "getaddrinfo failed" in formatted, formatted)
+        check("message d'origine conserve", "Connection error." in formatted, formatted)
+
+    try:
+        raise RuntimeError("erreur simple, sans cause")
+    except RuntimeError as plain:
+        formatted = _format_exc(plain)
+        check("pas de cause -> message inchange", formatted == "erreur simple, sans cause",
+              formatted)
 
     return r.summary()
 

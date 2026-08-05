@@ -15,6 +15,9 @@ d'appels. Couverture :
       optionnel ajoute a la caption
   T7  notify_failure : un seul message vers TELEGRAM_ADMIN_CHAT_ID (jamais le
       groupe), cause et tentatives presentes dans le texte
+  T8  _format_exc : corps de reponse HTTP expose (distingue un vrai refus
+      Telegram d'une page de blocage reseau), tronque au-dela de 300
+      caracteres, cause chainee exposee en l'absence de reponse HTTP
 """
 
 import sys
@@ -173,6 +176,62 @@ def run_tests():
         text = fake.calls[0]["data"]["text"]
         results.check("cause présente dans le message", "Étape 3" in text)
         results.check("nombre de tentatives présent dans le message", "3" in text)
+
+        # --- T8 : _format_exc ---------------------------------------------
+        results.section("T8 - _format_exc")
+
+        class _FakeHttpResponse:
+            def __init__(self, text, content_type):
+                self.text = text
+                self.headers = {"Content-Type": content_type}
+
+        class _FakeHttpError(Exception):
+            def __init__(self, msg, response):
+                super().__init__(msg)
+                self.response = response
+
+        # Vrai refus Telegram : corps JSON avec une description exploitable.
+        telegram_err = _FakeHttpError(
+            "403 Client Error: Forbidden for url: ...",
+            _FakeHttpResponse('{"ok":false,"description":"Forbidden: bot was kicked"}',
+                               "application/json"),
+        )
+        formatted = tn._format_exc(telegram_err)
+        results.check("corps de la reponse Telegram inclus", "bot was kicked" in formatted, formatted)
+        results.check("content-type inclus", "application/json" in formatted, formatted)
+
+        # Requete interceptee par un filtre reseau : page de blocage HTML.
+        blocked_err = _FakeHttpError(
+            "403 Client Error: Forbidden for url: ...",
+            _FakeHttpResponse("<html>Access Denied by Corporate Proxy</html>", "text/html"),
+        )
+        formatted = tn._format_exc(blocked_err)
+        results.check("page de blocage distincte d'un refus Telegram",
+                      "Access Denied" in formatted and "text/html" in formatted, formatted)
+
+        # Corps de reponse tres long -> tronque, jamais deverse integralement.
+        huge_err = _FakeHttpError("500", _FakeHttpResponse("x" * 1000, "text/html"))
+        formatted = tn._format_exc(huge_err)
+        results.check("corps long tronque", len(formatted) < 500, len(formatted))
+
+        # Pas de reponse HTTP, mais une cause chainee (erreur de connexion).
+        try:
+            try:
+                raise ConnectionError("getaddrinfo failed")
+            except ConnectionError as inner:
+                raise RuntimeError("Connection error.") from inner
+        except RuntimeError as chained:
+            formatted = tn._format_exc(chained)
+            results.check("cause chainee exposee sans reponse HTTP",
+                          "getaddrinfo failed" in formatted, formatted)
+
+        # Ni reponse, ni cause -> message inchange.
+        try:
+            raise RuntimeError("erreur simple, sans cause")
+        except RuntimeError as plain:
+            formatted = tn._format_exc(plain)
+            results.check("pas de reponse/cause -> message inchange",
+                          formatted == "erreur simple, sans cause", formatted)
 
     except Exception as e:  # pragma: no cover - filet de securite du runner
         results.fail("exécution des tests", e)

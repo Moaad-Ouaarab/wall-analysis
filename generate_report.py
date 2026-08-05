@@ -458,6 +458,18 @@ def _resolve_max_tokens(provider):
     return DEFAULT_MAX_TOKENS.get(provider, 4096)
 
 
+def _format_exc(e):
+    """
+    str(e) sur une erreur de connexion des SDK anthropic/groq (httpx en
+    dessous) est souvent un message generique du style "Connection error.",
+    qui ne dit rien de la cause reelle (DNS, proxy, pare-feu, certificat...).
+    La vraie exception transport est chainee dans __cause__ — l'exposer coute
+    rien et transforme un message inexploitable en piste de diagnostic.
+    """
+    cause = getattr(e, "__cause__", None)
+    return f"{e} — cause : {cause!r}" if cause else str(e)
+
+
 def _call_anthropic(api_key, system_text, user_text):
     import anthropic
     client = anthropic.Anthropic(api_key=api_key)
@@ -489,7 +501,7 @@ def _call_anthropic(api_key, system_text, user_text):
             return texte, resp.usage, model
         except (anthropic.APIError, anthropic.RateLimitError, anthropic.APIConnectionError) as e:
             if attempt == 0:
-                print(f"[Avertissement] Erreur Anthropic ({e}). Retry dans 2s...", file=sys.stderr)
+                print(f"[Avertissement] Erreur Anthropic ({_format_exc(e)}). Retry dans 2s...", file=sys.stderr)
                 time.sleep(2)
             else:
                 raise
@@ -515,7 +527,7 @@ def _call_groq(api_key, system_text, user_text):
             return resp.choices[0].message.content, resp.usage, model
         except Exception as e:
             if attempt == 0:
-                print(f"[Avertissement] Erreur Groq ({e}). Retry dans 2s...", file=sys.stderr)
+                print(f"[Avertissement] Erreur Groq ({_format_exc(e)}). Retry dans 2s...", file=sys.stderr)
                 time.sleep(2)
             else:
                 raise
@@ -928,7 +940,7 @@ def main():
     try:
         texte, usage, model_name = _call_api(provider, api_key, SYSTEM_PROMPT, user_text)
     except Exception as e:
-        print(f"[Erreur] Échec de l'appel API ({provider}) : {e}", file=sys.stderr)
+        print(f"[Erreur] Échec de l'appel API ({provider}) : {_format_exc(e)}", file=sys.stderr)
         sys.exit(1)
 
     if not texte:
