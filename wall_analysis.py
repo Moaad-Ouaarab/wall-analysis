@@ -6,7 +6,7 @@ Synchronized with SAS PROC SQL reference implementation (proc_v5.sql).
 import math
 import os
 import re
-import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 
 import numpy as np
@@ -38,7 +38,6 @@ MIN_CAP             = 10_000_000_000
 MIN_OPT_VOL         = 50_000
 MIN_OI              = 1_000_000
 
-WALL_RADIUS         = 30
 MAX_WALL_DTE        = 60
 NEAR_EM_MULT        = 1.5
 NEAR_DTE_MAX        = 21
@@ -46,7 +45,6 @@ NEAR_DTE_MAX        = 21
 MIN_TIME_VALUE_PCT  = 5
 DROP_STOCK_PROXY    = True
 
-WALL_RADIUS_EM      = 3
 SIDE_THRESHOLD      = 0.6
 DECAY_EM            = 2
 MIN_FLUX_VERDICT    = 3
@@ -60,12 +58,12 @@ USE_GAMMA_WEIGHT    = True
 BASE_VERDICT        = "GAMMA"  # "GAMMA" or "DOLLAR"
 ACTIONABLE_MIN_FLOW = 2_000_000
 
-# Max pain scraping parameters
+# Max pain / gamma flip scraping parameters
 OPTIONCHARTS_EMAIL    = os.environ.get("OPTIONCHARTS_EMAIL", "")
 OPTIONCHARTS_PASSWORD = os.environ.get("OPTIONCHARTS_PASSWORD", "")
 BASE_URL              = "https://optioncharts.io"
 LOGIN_PAGE_URL        = f"{BASE_URL}/users/sign_in"
-MAX_PAIN_PAUSE        = 0.5
+SCRAPE_MAX_WORKERS    = 5      # concurrent tickers scraped for max pain + gamma flip
 
 
 # Utility helpers for text parsing, date normalization, column stripping, and safe selection.
@@ -237,6 +235,49 @@ def fetch_max_pain(ticker, exp_date, session):
         return np.nan
 
 
+def fetch_gamma_flip(ticker, exp_date, session):
+    if pd.isna(exp_date):
+        return np.nan
+
+    date_str = pd.to_datetime(exp_date).strftime("%Y-%m-%d")
+    # Use the async endpoint that renders the gamma exposure summary table (incl. Gamma Flip / Zero Gamma)
+    url = (
+        f"{BASE_URL}/async/options_charts/gamma_exposure"
+        f"?expiration_dates={date_str}&option_type=all&strike_range=all"
+        f"&ticker={ticker}&gamma_exposure_type=open_interest"
+    )
+
+    try:
+        resp = session.get(url, timeout=15)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"[warning] Failed to fetch {url} for gamma flip: {e}")
+        return np.nan
+
+    html = resp.text
+
+    row_match = re.search(r'<th>\s*Gamma Flip \(Zero Gamma\)', html, re.IGNORECASE)
+    td_match = re.search(r'<td[^>]*>(.*?)</td>', html[row_match.end():], re.DOTALL) if row_match else None
+
+    if not td_match:
+        debug_path = paths.DEBUG_DIR / f"gamma_flip_{ticker}.html"
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"[warning] No 'Gamma Flip (Zero Gamma)' row found for {ticker} {date_str} (debug saved to {debug_path})")
+        return np.nan
+
+    gamma_flip_text = re.sub(r'<[^>]+>', '', td_match.group(1)).strip()
+
+    if not gamma_flip_text:
+        return np.nan
+
+    try:
+        return float(gamma_flip_text.replace(',', '').replace('$', ''))
+    except ValueError:
+        print(f"[warning] Could not parse gamma flip '{gamma_flip_text}' for {ticker} {date_str}")
+        return np.nan
+
+
 # Module 0: Loads and cleans all CSV inputs from the downloads folder and market cap file.
 def load_inputs():
     names = {
@@ -301,8 +342,8 @@ def build_walls(oi_df, ticker_df):
     oi["strike_distance_pct"] = (oi["strike"] - oi["underlying_price"]).abs() / oi["underlying_price"] * 100
 
     before = len(oi)
-    oi = oi[(oi["underlying_price"] > 0) & (oi["dte"] <= MAX_WALL_DTE) & (oi["strike_distance_pct"] <= WALL_RADIUS)]
-    log_filter("wall radius + max_wall_dte", before, len(oi))
+    oi = oi[(oi["underlying_price"] > 0) & (oi["dte"] <= MAX_WALL_DTE)]
+    log_filter("max_wall_dte", before, len(oi))
 
     top = oi.sort_values(["ticker", "option_type", "open_interest"], ascending=[True, True, False]).groupby(["ticker", "option_type"], as_index=False).head(1)
 
@@ -464,7 +505,7 @@ def derive_trade_side_and_camp(df):
     df["trade_side"] = np.select([df["position_ratio"] >= SIDE_THRESHOLD, df["position_ratio"] <= (1 - SIDE_THRESHOLD)], ["ACHAT", "VENTE"], default="MILIEU")
 
     df["dist_flux_mur_em"] = np.where(df["wall_strike"].notna() & (df["expected_move_1d"] > 0), (df["strike"] - df["wall_strike"]).abs() / df["expected_move_1d"], np.nan)
-    df["dans_rayon"] = df["dist_flux_mur_em"].notna() & (df["dist_flux_mur_em"] <= WALL_RADIUS_EM)
+    df["dans_rayon"] = df["dist_flux_mur_em"].notna()
     df["poids_flux"] = np.where(df["dans_rayon"], np.exp(-df["dist_flux_mur_em"] / DECAY_EM), 0)
 
     df["camp"] = "HORS_JEU"
@@ -687,7 +728,7 @@ def apply_formatting(path, wall_verdict_cols, flow_scored_cols):
         "n_flux_rayon", "n_attaque", "n_defense", "n_indetermine", "n_au_mur", "total_value_num", "total_size", "average_price", "intrinsic_value",
         "time_value", "implied_volatility_30d", "iv_rank", "underlying_price", "strike", "bid_at_execution", "ask_at_execution", "ticker_oi",
         "Strike", "DTE", "Dist EM", "N att", "N def", "Flux attaque", "Flux defense", "Ratio", "% att",
-        "Underlying Price", "Max Pain", "P(Touch)", "Ratio Pilote", "N Flux", "Flux Total", "z_wall", "portee_dispo", "p_touch",
+        "Underlying Price", "Max Pain", "Gamma Flip", "P(Touch)", "Ratio Pilote", "N Flux", "Flux Total", "z_wall", "portee_dispo", "p_touch",
         "signal_id", "dte", "total_size", "wall_dte", "wall_score", "dist_flux_mur_em", "poids_flux", "val_attaque", "val_defense",
         "ctr_attaque", "ctr_defense", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense", "ratio_pilote", "p_touch",
         "N gamma",
@@ -823,24 +864,33 @@ def main():
     wall_verdict    = aggregate_verdict(flow_sided)
     flow_scored     = build_flow_scored(flow_sided, wall_verdict)
 
-    # Phase 7 — Scoped Max Pain Scraping for Actionable Shortlist
+    # Phase 7 — Scoped Max Pain + Gamma Flip Scraping for Actionable Shortlist (concurrent per ticker)
     targets = wall_verdict[wall_verdict["actionnable"]].copy()
     max_pain_map = {}
+    gamma_flip_map = {}
     if not targets.empty:
-        print(f"[info] Fetching max pain for {len(targets)} shortlisted tickers (of {len(wall_verdict)} total)...")
-        max_pain_session = get_max_pain_session()
-        for _, row in targets.iterrows():
-            max_pain_map[row["ticker"]] = fetch_max_pain(row["ticker"], row["wall_exp"], max_pain_session)
-            time.sleep(MAX_PAIN_PAUSE)
+        print(f"[info] Fetching max pain + gamma flip for {len(targets)} shortlisted tickers (of {len(wall_verdict)} total)...")
+        scrape_session = get_max_pain_session()
+
+        def scrape_ticker(ticker, wall_exp):
+            return ticker, fetch_max_pain(ticker, wall_exp, scrape_session), fetch_gamma_flip(ticker, wall_exp, scrape_session)
+
+        with ThreadPoolExecutor(max_workers=SCRAPE_MAX_WORKERS) as executor:
+            futures = [executor.submit(scrape_ticker, row["ticker"], row["wall_exp"]) for _, row in targets.iterrows()]
+            for future in as_completed(futures):
+                ticker, max_pain_val, gamma_flip_val = future.result()
+                max_pain_map[ticker] = max_pain_val
+                gamma_flip_map[ticker] = gamma_flip_val
     else:
-        print("[info] No actionable tickers shortlisted; skipping max pain scraping.")
+        print("[info] No actionable tickers shortlisted; skipping max pain / gamma flip scraping.")
 
     wall_verdict["max_pain"] = wall_verdict["ticker"].map(max_pain_map)
+    wall_verdict["gamma_flip"] = wall_verdict["ticker"].map(gamma_flip_map)
 
     # Expanded Wall_Verdict Columns for full diagnostic view (v5: +Regime, +N gamma, +GEX net, +Gamma dealer, +Scenario)
     restitution_cols = [
         "ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "portee_dispo", "z_wall", "p_touch",
-        "spot", "max_pain", "ratio_pilote", "canal_pilote", "ratio_gam", "ratio_dir",
+        "spot", "max_pain", "gamma_flip", "ratio_pilote", "canal_pilote", "ratio_gam", "ratio_dir",
         "n_attaque", "n_defense", "n_flux_qualifie", "flow_attaque", "flow_defense", "flow_total_qualifie",
         "ratio_ad", "ratio_ad_size", "verdict", "conviction", "alignement", "coherence",
         "wall_regime", "n_gam_qualifie", "gex_ratio", "regime_gamma", "scenario", "actionnable"
@@ -855,6 +905,7 @@ def main():
         "p_touch": "P(Touch)",
         "spot": "Underlying Price",
         "max_pain": "Max Pain",
+        "gamma_flip": "Gamma Flip",
         "ratio_pilote": "Ratio Pilote",
         "canal_pilote": "Canal Pilote",
         "ratio_gam": "Ratio Gamma",
@@ -889,6 +940,7 @@ def main():
     wall_verdict_out["Z-Wall"]            = wall_verdict_out["Z-Wall"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Underlying Price"]  = wall_verdict_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Max Pain"]          = wall_verdict_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    wall_verdict_out["Gamma Flip"]        = wall_verdict_out["Gamma Flip"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["P(Touch)"]          = wall_verdict_out["P(Touch)"].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
     wall_verdict_out["Ratio Pilote"]      = wall_verdict_out["Ratio Pilote"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     wall_verdict_out["Ratio Gamma"]       = wall_verdict_out["Ratio Gamma"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
@@ -904,7 +956,7 @@ def main():
     # v5: scenario comes from agg (wall_franchi-aware), not recomputed inline
     shortlist_cols = [
         "ticker", "spot", "norm_dist_wall", "wall_type", "wall_strike", "wall_dte",
-        "p_touch", "ratio_pilote", "conviction", "alignement", "max_pain",
+        "p_touch", "ratio_pilote", "conviction", "alignement", "max_pain", "gamma_flip",
         "scenario", "wall_regime", "regime_gamma"
     ]
     shortlist = wall_verdict[wall_verdict["actionnable"]].copy()
@@ -912,7 +964,7 @@ def main():
         "spot": "Underlying Price", "norm_dist_wall": "Dist EM", "wall_type": "Mur",
         "wall_strike": "Strike", "wall_dte": "DTE", "p_touch": "P(Touch)",
         "ratio_pilote": "Ratio Pilote", "conviction": "Conviction",
-        "alignement": "Alignement", "max_pain": "Max Pain",
+        "alignement": "Alignement", "max_pain": "Max Pain", "gamma_flip": "Gamma Flip",
         "scenario": "Scenario", "wall_regime": "Regime", "regime_gamma": "Gamma dealer"
     }
     shortlist_out = select_cols(shortlist, shortlist_cols).rename(columns=shortlist_rename)
@@ -920,6 +972,7 @@ def main():
     shortlist_out["Dist EM"]           = shortlist_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     shortlist_out["Underlying Price"]  = shortlist_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     shortlist_out["Max Pain"]          = shortlist_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    shortlist_out["Gamma Flip"]        = shortlist_out["Gamma Flip"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
     shortlist_out["P(Touch)"]          = shortlist_out["P(Touch)"].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
     shortlist_out["Ratio Pilote"]      = shortlist_out["Ratio Pilote"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
 
@@ -952,7 +1005,7 @@ def main():
         "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque",
         "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank",
         "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie",
-        "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain",
+        "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain", "gamma_flip",
         "portee_dispo", "z_wall", "p_touch", "atteignable", "ratio_gam", "ratio_dir", "ratio_pilote", "canal_pilote", "alignement", "actionnable",
         # v5 new history columns
         "wall_franchi", "gex_net", "gex_net_mur", "gex_brut", "n_dlr_long", "n_dlr_short",

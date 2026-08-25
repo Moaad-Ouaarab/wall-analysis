@@ -29,10 +29,14 @@ from _common import Results          # ajoute aussi la racine du depot a sys.pat
 import paths
 from generate_report import (
     BLOCK_LABELS,
-    SYSTEM_PROMPT,
+    GROQ_BLOC_E_ROWS,
+    REQUIRED_SECTIONS,
+    SYSTEM_PROMPT_DEFAULT,
+    SYSTEM_PROMPT_GROQ,
     _count_retained,
     _format_exc,
     build_user_prompt,
+    compact_blocks_for_groq,
     format_macro_for_prompt,
     group_blocks,
     md_inline,
@@ -194,6 +198,22 @@ def _run_suite(tmpdir):
         check("consigne de ne rien inferer", "ne rien en inferer" in rendered)
         check("en-tete de lecture injecte verbatim",
               "# MACRO SENTIMENT SUMMARY" in rendered and "CLE DE LECTURE" in rendered)
+
+        # Allegement Groq : seul le bloc E est coupe, et il annonce sa coupe.
+        big_e = pd.DataFrame({"ticker": [f"T{i}" for i in range(15)],
+                              "valeur": list(range(15))})
+        full = dict(blocks2, E=big_e)
+        trimmed, labels = compact_blocks_for_groq(full)
+        check("bloc E coupe a GROQ_BLOC_E_ROWS",
+              len(trimmed["E"]) == GROQ_BLOC_E_ROWS, len(trimmed["E"]))
+        check("blocs de decision A-D intacts",
+              all(trimmed[k].equals(full[k]) for k in ("A", "C", "D") if k in full))
+        check("source non mutee", len(full["E"]) == 15, len(full["E"]))
+        check("coupe annoncee au LLM",
+              "tronquee" in format_macro_for_prompt(header2, trimmed, labels))
+        small = dict(blocks2, E=big_e.head(3))
+        check("bloc E deja court laisse tel quel",
+              compact_blocks_for_groq(small)[0]["E"].equals(small["E"]))
     except Exception as exc:
         check("T2 sans exception", False, exc)
         traceback.print_exc()
@@ -205,21 +225,32 @@ def _run_suite(tmpdir):
     header3, blocks3 = parse_multiblock_csv(path3)
     check("fichier sans bloc -> dict vide", blocks3 == {}, blocks3)
 
-    # -- T3 : system prompt purge du schema legacy -------------------------
-    print("\n--- T3 : system prompt ---")
-    folded_prompt = SYSTEM_PROMPT.lower()
-    for token in LEGACY_TOKENS:
-        check(f"absent du prompt : {token}", token not in folded_prompt)
-    check("ATTAQUE/DEFENSE absent du volet ETF",
-          "attaque" not in folded_prompt and "defense" not in folded_prompt)
-    for needed in ["gex_ratio", "net_flow", "put_call_value", "n_signaux_dispo",
-                   "taux_exploitable", "term_slope", "iv_rank", "vol_oi_ratio"]:
-        check(f"present dans le prompt : {needed}", needed in folded_prompt)
-    check("consigne NA presente", "limite de données" in SYSTEM_PROMPT)
-    check("matrice 8 cas conservee",
-          all(f"| {n} |" in SYSTEM_PROMPT for n in range(1, 9)))
-    check("max pain toujours exclu", "Max Pain" in SYSTEM_PROMPT)
-    check("regle de divergence presente", "QQQ pour la tech Nasdaq" in SYSTEM_PROMPT)
+    # -- T3 : system prompts purges du schema legacy -----------------------
+    # Les deux variantes (defaut / Groq) portent la meme logique de decision :
+    # elles sont tenues au meme contrat.
+    print("\n--- T3 : system prompts ---")
+    for label, prompt in [("defaut", SYSTEM_PROMPT_DEFAULT), ("groq", SYSTEM_PROMPT_GROQ)]:
+        folded_prompt = prompt.lower()
+        for token in LEGACY_TOKENS:
+            check(f"[{label}] absent du prompt : {token}", token not in folded_prompt)
+        check(f"[{label}] ATTAQUE/DEFENSE absent du volet ETF",
+              "attaque" not in folded_prompt and "defense" not in folded_prompt)
+        for needed in ["gex_ratio", "net_flow", "put_call_value", "n_signaux_dispo",
+                       "taux_exploitable", "term_slope", "iv_rank", "vol_oi_ratio"]:
+            check(f"[{label}] present dans le prompt : {needed}", needed in folded_prompt)
+        check(f"[{label}] consigne NA presente", "limite de données" in prompt)
+        check(f"[{label}] matrice 8 cas conservee",
+              all(f"| {n} |" in prompt for n in range(1, 9)))
+        check(f"[{label}] max pain toujours exclu", "Max Pain" in prompt)
+        check(f"[{label}] regle de divergence presente", "QQQ pour la tech Nasdaq" in prompt)
+        # Le contrat de sortie doit etre identique quel que soit le fournisseur :
+        # validate_sections() et le rendu PDF ne connaissent qu'une seule structure.
+        for titre, _ in REQUIRED_SECTIONS:
+            check(f"[{label}] section imposee : {titre}", f"## {titre}" in prompt)
+
+    check("variante groq plus courte que la variante par defaut",
+          len(SYSTEM_PROMPT_GROQ) < len(SYSTEM_PROMPT_DEFAULT),
+          f"groq={len(SYSTEM_PROMPT_GROQ)} defaut={len(SYSTEM_PROMPT_DEFAULT)}")
 
     # -- T4 : validation des sections --------------------------------------
     print("\n--- T4 : contrat des 6 sections ---")
@@ -237,6 +268,20 @@ def _run_suite(tmpdir):
     check("titres sans accents acceptes",
           validate_sections(_COMPLETE_REPORT.replace("décision", "decision")
                             .replace("méritent", "meritent")) == [])
+    # Typographie du modele : un tiret insecable (U+2011) dans "Garde-fous" a
+    # deja fait rejeter un rapport complet comme tronque. Idem tiret cadratin
+    # et espace insecable.
+    check("tiret insecable (U+2011) tolere dans un titre",
+          validate_sections(_COMPLETE_REPORT.replace("Garde-fous", "Garde‑fous")) == [],
+          validate_sections(_COMPLETE_REPORT.replace("Garde-fous", "Garde‑fous")))
+    check("tiret cadratin tolere dans un titre",
+          validate_sections(_COMPLETE_REPORT.replace("Garde-fous", "Garde–fous")) == [])
+    check("espace insecable toleree dans un titre",
+          validate_sections(_COMPLETE_REPORT.replace("Positions retenues",
+                                                     "Positions retenues")) == [])
+    check("pliage typographique de strip_accents",
+          strip_accents("Garde‑fous") == "garde-fous",
+          strip_accents("Garde‑fous"))
     check("comptage des positions retenues", _count_retained(_COMPLETE_REPORT) == 1,
           _count_retained(_COMPLETE_REPORT))
 

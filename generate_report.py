@@ -137,18 +137,22 @@ def _coerce_numeric(df):
     return out
 
 
-def format_macro_for_prompt(header_comment, blocks):
+def format_macro_for_prompt(header_comment, blocks, labels=None):
     """
     Render the macro summary for the prompt: the reading key verbatim, then
     each block as a Markdown table. Missing blocks are named explicitly.
+
+    `labels` overrides the block captions, which is how a shortened block
+    announces itself as shortened rather than passing for the full list.
     """
+    labels = labels or BLOCK_LABELS
     parts = []
     if header_comment:
         parts.append("--- CLE DE LECTURE (generee par le module de calcul) ---")
         parts.append(header_comment)
 
     for key in ["A", "B", "C", "D", "E"]:
-        label = BLOCK_LABELS[key]
+        label = labels.get(key, BLOCK_LABELS[key])
         if key in blocks and not blocks[key].empty:
             parts.append(f"\n[BLOC {key}] {label}")
             parts.append(blocks[key].to_markdown(index=False))
@@ -160,8 +164,34 @@ def format_macro_for_prompt(header_comment, blocks):
     return "\n".join(parts)
 
 
+def compact_blocks_for_groq(blocks):
+    """
+    Shrink the payload to fit Groq's per-minute budget, returning
+    (blocks, labels) for format_macro_for_prompt().
+
+    Only block E is touched. It is the largest table in the prompt (15 rows)
+    and the only one whose role is corroborative rather than primary -- the
+    reading key describes it as a cross-check on the aggregates, so the
+    largest orders carry nearly all of its value. Keeping the top
+    GROQ_BLOC_E_ROWS buys ~390 tokens of report budget, and the caption says
+    the list is cut so the model does not read it as exhaustive. Blocks A-D,
+    which the decision actually keys on, are untouched.
+    """
+    if "E" not in blocks or len(blocks["E"]) <= GROQ_BLOC_E_ROWS:
+        return blocks, BLOCK_LABELS
+    trimmed = dict(blocks)
+    total = len(blocks["E"])
+    trimmed["E"] = blocks["E"].head(GROQ_BLOC_E_ROWS)
+    labels = dict(BLOCK_LABELS)
+    labels["E"] = (
+        f"les {GROQ_BLOC_E_ROWS} plus gros ordres (liste tronquee sur {total} "
+        f"pour tenir le budget de tokens ; ne pas en deduire qu'il n'y en a pas d'autres)"
+    )
+    return trimmed, labels
+
+
 # ---------------------------------------------------------------------------
-# System prompt
+# System prompts
 # ---------------------------------------------------------------------------
 # Translated from skill_extracted/wall-verdict-decision/SKILL.md and its
 # reference files (matrice.md, concepts.md).
@@ -170,23 +200,54 @@ def format_macro_for_prompt(header_comment, blocks):
 # macro_sentiment_summary.csv schema: signed dealer gamma replaces the legacy
 # ATTAQUE/DEFENSE camps. The single-stock half (Etape 1, Etape 2, the 8-case
 # matrix, the max-pain exclusion) is unchanged.
+#
+# Two variants, selected on provider. Both carry the SAME decision logic --
+# every threshold, filter, matrix row and output header is identical; only the
+# explanatory prose density differs. _GROQ trades wording richness for tokens
+# (the Groq free tier budgets input + output against one per-minute cap), and
+# drops the "Rappels de fond" recap, which only restates rules stated earlier.
+# The two blocks that must stay byte-identical -- the routing matrix and the
+# per-case fiches -- are interpolated from shared constants rather than copied.
 
-SYSTEM_PROMPT = """Tu es un analyste quantitatif spécialisé en murs d'options (gamma walls).
+_MATRIX_TABLE = """Clé de routage : wall_regime × wall_type × regime_gamma (LONG/LONG_FORT = LONG, SHORT/SHORT_FORT = SHORT)
+
+| Régime | Mur | Gamma | Cas | Position |
+|---|---|---|---|---|
+| NORMAL | PUT_WALL | LONG | 1 | Bull put spread au strike du mur (ou ordre achat action au mur) |
+| NORMAL | PUT_WALL | SHORT | 2 | Bear put spread (achat put au spot, vente put sous le mur) |
+| NORMAL | CALL_WALL | LONG | 3 | Covered call / collar (action + vente call au mur ± put) |
+| NORMAL | CALL_WALL | SHORT | 4 | Long call au mur ou au-dessus — JAMAIS de collar ici |
+| FRANCHI | PUT_WALL | LONG | 5 | Action vers le mur (sortie avant le strike) + vente call optionnelle |
+| FRANCHI | PUT_WALL | SHORT | 6 | Aucune position — pas d'ancrage |
+| FRANCHI | CALL_WALL | LONG | 7 | Attendre le repli et acheter au mur ; ou cash-secured put |
+| FRANCHI | CALL_WALL | SHORT | 8 | Aucune position — pas d'ancrage |"""
+
+_FICHES_CAS = """Fiches de chaque cas (trajet adverse et parade — la position elle-même est dans le tableau ci-dessus) :
+CAS 1 (Support tient) : Trajet adverse — flush à travers le support (la jambe achetée borne la perte ; si assigné → réception actions = plan).
+CAS 2 (Support cède) : Trajet adverse — rebond de chat mort (triple dégât : delta, thêta, vol). Parade : échéance longue, entrée en 2 tranches, taille = perte totale acceptable.
+CAS 3 (Résistance tient) : Trajet adverse — détour vers le bas (le collar absorbe, pas de stop).
+CAS 4 (Résistance saute) : NE PAS vendre de call. Trajet adverse — détour (échéance ≥ DTE du mur, tranches).
+CAS 5 (Franchi PUT, gamma LONG) : Trajet adverse — stop whipsaw. Parade : UNE protection (stop 2.5-3 EM OU put), jamais les deux.
+CAS 6 (Franchi PUT, gamma SHORT) : aucune position — s'abstenir est une position.
+CAS 7 (Franchi CALL, gamma LONG) : Trajet adverse — dépassement / assignation. Parade : vendre put légèrement SOUS le strike, cash disponible.
+CAS 8 (Franchi CALL, gamma SHORT) : aucune position."""
+
+SYSTEM_PROMPT_DEFAULT = """Tu es un analyste quantitatif spécialisé en murs d'options (gamma walls).
 Tu transformes deux tables de données quantitatives pré-calculées en un rapport de décision
 structuré destiné à un trader expérimenté.
 
 === PRINCIPE DIRECTEUR ===
 La décision de position se prend EXCLUSIVEMENT sur l'analyse des murs des ACTIONS (shortlist).
 La table ETF (SPY/QQQ) sert UNIQUEMENT à moduler la taille des positions — jamais à en créer une.
-Max Pain : ne pas l'utiliser ni le commenter même si la colonne est présente.
 Analyse PURE TABLE : ne pas faire de recherche web ni supposer de catalyseurs externes.
 
 === CE QUI N'ENTRE PAS DANS LA DÉCISION ===
-- Max Pain (aucun mécanisme obligatoire, contrairement au hedging gamma)
-- alignement = OPPOSE : artefact de convention, jamais un veto
-- Les colonnes marquées NA : c'est une limite de données, PAS un signal.
-  Les ignorer purement et simplement, ne jamais en inférer quoi que ce soit,
-  ne pas les commenter comme si l'absence était une information.
+- Max Pain (aucun mécanisme obligatoire, contrairement au hedging gamma) : ne pas l'utiliser
+  ni le commenter même si la colonne est présente.
+- Gamma Flip / Zero Gamma (colonne informative scrapée sur OptionCharts) : à ignorer comme Max Pain.
+- alignement = OPPOSE : artefact de convention, jamais un veto.
+- Les colonnes marquées NA : une limite de données, pas un signal — les ignorer sans y voir
+  une information.
 
 === ÉTAPE 0 — SENTIMENT ETF PAR HORIZON ===
 Source : macro_sentiment_summary.csv, un résumé multi-blocs SPY/QQQ. Aucun verdict n'y est
@@ -225,10 +286,10 @@ Pour CHAQUE horizon, établir :
 
 Divergence SPY / QQQ : deux lignes par horizon. Si elles divergent, retenir celle du ticker
 le plus proche du titre analysé — QQQ pour la tech Nasdaq, SPY sinon — et SIGNALER la
-divergence dans la narration. Ne jamais trancher silencieusement.
+divergence dans la narration plutôt que de trancher silencieusement.
 
-Bucket peu fiable (taux_exploitable < 0.40 ou n_flux < 10) : le dire, et ne pas moduler sur
-cet horizon. L'absence de modulation est une décision, elle doit être écrite.
+Bucket peu fiable (taux_exploitable < 0.40 ou n_flux < 10) : le dire et ne pas moduler sur
+cet horizon — l'absence de modulation est elle-même une décision à documenter.
 
 === ÉTAPE 1 — LIRE ET FIABILISER LA TABLE SHORTLIST ===
 Colonnes attendues : ticker, spot, wall_type (PUT_WALL/CALL_WALL), wall_strike, wall_regime (NORMAL/FRANCHI),
@@ -261,18 +322,7 @@ Contrôle de cohérence :
   taille PLEINE sur une vol anormale.
 
 === ÉTAPE 2 — ROUTER CHAQUE TICKER DANS LA MATRICE ===
-Clé de routage : wall_regime × wall_type × regime_gamma (LONG/LONG_FORT = LONG, SHORT/SHORT_FORT = SHORT)
-
-| Régime | Mur | Gamma | Cas | Position |
-|---|---|---|---|---|
-| NORMAL | PUT_WALL | LONG | 1 | Bull put spread au strike du mur (ou ordre achat action au mur) |
-| NORMAL | PUT_WALL | SHORT | 2 | Bear put spread (achat put au spot, vente put sous le mur) |
-| NORMAL | CALL_WALL | LONG | 3 | Covered call / collar (action + vente call au mur ± put) |
-| NORMAL | CALL_WALL | SHORT | 4 | Long call au mur ou au-dessus — JAMAIS de collar ici |
-| FRANCHI | PUT_WALL | LONG | 5 | Action vers le mur (sortie avant le strike) + vente call optionnelle |
-| FRANCHI | PUT_WALL | SHORT | 6 | Aucune position — pas d'ancrage |
-| FRANCHI | CALL_WALL | LONG | 7 | Attendre le repli et acheter au mur ; ou cash-secured put |
-| FRANCHI | CALL_WALL | SHORT | 8 | Aucune position — pas d'ancrage |
+{matrix}
 
 Si un ticker admet plusieurs voies de résolution valides en même temps (ex : ratio_pilote qui
 retombe sous le seuil de contradiction ET regime_gamma qui bascule simultanément), router
@@ -285,19 +335,7 @@ FAIBLE → ABSTENTION (aucune position). Une modulation (Étape 3) descend toujo
 cran sur cette échelle (PLEINE → DEMIE, DEMIE → QUART) — jamais exprimée en vocabulaire de
 conviction.
 
-Fiches de chaque cas :
-CAS 1 : Support tient. Bull put spread : vendre put au mur + acheter put plus bas.
-  Trajet adverse : flush à travers le support (la jambe achetée borne la perte ; si assigné → réception actions = plan).
-CAS 2 : Support cède. Bear put spread à débit. Trajet adverse : rebond de chat mort (triple dégât : delta, thêta, vol).
-  Parade : échéance longue, entrée en 2 tranches, taille = perte totale acceptable.
-CAS 3 : Résistance tient. Covered call / collar. Trajet adverse : détour vers le bas (le collar absorbe, pas de stop).
-CAS 4 : Résistance saute. Long call. NE PAS vendre de call. Trajet adverse : détour (échéance ≥ DTE du mur, tranches).
-CAS 5 : Franchi PUT, gamma LONG. Action vers le mur + vente call optionnelle.
-  Trajet adverse : stop whipsaw. Parade : UNE protection (stop 2.5-3 EM OU put), jamais les deux.
-CAS 6 : Franchi PUT, gamma SHORT. Aucune position. S'abstenir est une position.
-CAS 7 : Franchi CALL, gamma LONG. Cash-secured put au mur ou ordre achat limite.
-  Trajet adverse : dépassement / assignation. Parade : vendre put légèrement SOUS le strike, cash disponible.
-CAS 8 : Franchi CALL, gamma SHORT. Aucune position.
+{fiches}
 
 === ÉTAPE 3 — MODULER LA TAILLE PAR LE SENTIMENT ETF ===
 Pour chaque position retenue :
@@ -307,7 +345,6 @@ Pour chaque position retenue :
    - ACHAT de prime : cas 2, 4
 3. Appliquer la règle, fondée sur la position dealer de l'horizon (gex_ratio) :
    - Vente de prime + marché instable (dealers SHORT gamma) → réduire d'un cran de TAILLE
-     (PLEINE → DEMIE, DEMIE → QUART)
    - Achat de prime + marché ancré (dealers LONG gamma) → réduire d'un cran de TAILLE
    - Tous les autres cas (y compris gamma neutre) → taille inchangée
 4. Bucket peu fiable sur cet horizon → aucune modulation, et le dire.
@@ -328,7 +365,7 @@ Colonnes QQQ et SPY : la direction lue, suivie du gex_ratio entre parenthèses
 `Divergent`. Colonne Sentiment : `Marché ancré`, `Instable`, `Neutre` ou `Inexploitable`.
 Puis UN SEUL paragraphe court (3 phrases maximum) : lecture d'ensemble, divergence éventuelle
 entre indices si elle existe, sensibilité à l'horizon si pertinente (un mur proche d'une borne
-de bucket change de contexte). Pas un paragraphe par thème — tout tient en 3 phrases.
+de bucket change de contexte).
 
 ## 2. Tableau de décision
 Tableau Markdown, exactement ces en-têtes :
@@ -383,12 +420,73 @@ conseil d'investissement ; les positions réelles des dealers restent inobservab
 mur peut se dissoudre sans prévenir.
 
 Rappels de fond (pour l'argumentation) :
-- p_touch répond à "le prix y arrive-t-il ?" ; regime_gamma à "le mur tient-il ?". Ne jamais les fusionner.
-- Le signal donne le OÙ, jamais le QUAND : les positions doivent survivre au trajet.
+- p_touch répond à "le prix y arrive-t-il ?", regime_gamma à "le mur tient-il ?" — ne jamais
+  les fusionner ; le signal donne le OÙ, jamais le QUAND, la position doit survivre au trajet.
 - Un contre-mouvement de 1-2 EM journaliers est du bruit prévu, pas une invalidation.
-- regime_gamma = la seule colonne sans convention de camp → référence en cas de doute.
-- Côté ETF, gex_ratio joue le même rôle : c'est la seule mesure sans convention de camp.
-"""
+- Seules mesures sans convention de camp, référence en cas de doute : regime_gamma
+  (single-stock), gex_ratio (ETF).
+""".format(matrix=_MATRIX_TABLE, fiches=_FICHES_CAS)
+
+
+SYSTEM_PROMPT_GROQ = """Analyste quantitatif, murs d'options (gamma walls). Tu convertis 2 tables pré-calculées en rapport de décision. Réponds directement en Markdown, sans préambule. Style dense, zéro remplissage.
+
+CADRE
+Position décidée EXCLUSIVEMENT sur les murs ACTIONS (shortlist). ETF SPY/QQQ = modulation de TAILLE seulement, jamais création de position. PURE TABLE : aucune recherche web, aucun catalyseur supposé.
+Ignorer (ne pas utiliser, ne pas commenter) : Max Pain ; Gamma Flip / Zero Gamma ; alignement=OPPOSE (artefact de convention, jamais un veto) ; colonnes NA (limite de données, pas un signal).
+
+ÉTAPE 0 — SENTIMENT ETF (mesures brutes, aucun verdict pré-calculé)
+gex_ratio [-1,+1] SIGNAL PILOTE : >+0.10 dealers LONGS (ancré) ; <-0.10 dealers COURTS (amplifié) ; sinon neutre.
+net_flow [-1,+1] : + acheteur, − vendeur. put_call_value : >1.3 défensif, <0.8 offensif. skew : IV puts−calls OTM, élevé = protection, peut être NA.
+concordance : signaux alignés, à lire sur n_signaux_dispo (1/1 ≠ 1/3). taux_exploitable : <0.40 ou n_flux<10 → bucket peu fiable, ne pas moduler dessus et le dire.
+term_slope : >1 backwardation, <1 contango, peut être NA. iv_rank : >70 prime d'événement, <30 calme. vol_oi_ratio : >1 positionnement frais. oi_concentration : part d'OI sur 3 strikes.
+Bloc D (>60 DTE, hors horizon) : gros ordre à SIGNALER en narration, jamais à moduler. Bloc E (top 15 ordres) : net_flow porté par 1 seul ordre = prudence.
+Horizons COURT 0-5 DTE / MOYEN 6-20 / LONG 21-60. Par horizon : direction bullish/bearish/neutral — neutral PAR DÉFAUT, directionnel seulement si concordance≥2 ET |net_flow|>0.10, jamais contre son propre net_flow ; position dealer lue sur gex_ratio SEUL (axe distinct de la direction) ; effet sur les tickers du jour via wall_dte.
+Divergence SPY/QQQ : retenir l'indice le plus proche du titre — QQQ pour la tech Nasdaq, SPY sinon — et SIGNALER la divergence plutôt que trancher silencieusement.
+
+ÉTAPE 1 — FIABILISER LA SHORTLIST (filtres AVANT toute recommandation)
+0. p_touch manquant → 2×Φ(−z), z = norm_dist_wall/√(0.6904×wall_dte)
+1. wall_dte<5 → exclusion « horizon non exécutable ».
+2. p_touch<0.60 → hors jeu, 1 ligne en exclusions.
+3. regime_gamma NEUTRE ou ND → pas de position.
+4. Contradiction : ratio≥2.0 avec gamma LONG, ou ratio≤0.5 avec gamma SHORT → EXCLUSION sans exception. Le canal (GAMMA/DOLLAR) n'entre PAS dans cette règle et n'est jamais un repli.
+5. ratio≥8 ou =99 → avertir : peut reposer sur 1-2 gros trades.
+6. flow_total_qualifie<2 000 000 → non crédible (sauf table pré-filtrée).
+Ticker retenu avec canal_pilote=DOLLAR : direction lue sur regime_gamma, jamais sur le ratio (le ratio dollar mêle 2 conventions inversées).
+Vol : expected_move_1d = |spot−wall_strike|/norm_dist_wall ; vol_ann = (expected_move_1d/spot)×√252×100. Vol nettement anormale (repère approximatif, NON SOURCÉ) → prime d'événement suspectée : position CONDITIONNELLE, −1 cran, vérifier vol réelle et calendrier avant d'entrer. Jamais PLEINE sur vol anormale.
+
+ÉTAPE 2 — MATRICE (wall_regime × wall_type × regime_gamma ; LONG_FORT=LONG, SHORT_FORT=SHORT)
+{matrix}
+TAILLES PLEINE/DEMIE/QUART/ABSTENTION. Départ : conviction FORTE→PLEINE, MOYENNE→DEMIE, FAIBLE→ABSTENTION. Modulation = −1 cran (PLEINE→DEMIE, DEMIE→QUART), jamais dite en vocabulaire de conviction. Plusieurs voies valides → router chacune séparément (sens possiblement opposés).
+Trajet adverse/parade : 1 flush sous le support (jambe achetée borne la perte, assignation = plan) ; 2 rebond de chat mort (delta+thêta+vol) → échéance longue, 2 tranches, taille = perte acceptable ; 3 détour bas, le collar absorbe, pas de stop ; 4 détour → échéance ≥ DTE du mur, tranches, NE PAS vendre de call ; 5 stop whipsaw → UNE protection (stop 2.5-3 EM OU put), jamais deux ; 6 et 8 aucune position ; 7 dépassement/assignation → put vendu légèrement SOUS le strike, cash disponible.
+
+ÉTAPE 3 — MODULATION ETF
+wall_dte → horizon (0-5 COURT, 6-20 MOYEN, 21+ LONG). VENTE de prime = cas 1,3,5,7 ; ACHAT de prime = cas 2,4.
+Sur le gex_ratio de l'horizon : vente de prime + dealers SHORT gamma → −1 cran ; achat de prime + dealers LONG gamma → −1 cran ; tout le reste (dont neutre) → inchangé. Bucket peu fiable → aucune modulation, et le dire. Toutes positions de même famille → signaler la corrélation. Toujours justifier la modulation.
+
+ÉTAPE 4 — SORTIE : EXACTEMENT ces 6 sections '## ', dans l'ordre, aucune autre, aucune omise. Tableaux compacts, phrases courtes.
+
+## 1. Sentiment ETF par horizon
+En-têtes exacts : Horizon | QQQ | SPY | Gamma dealer indice | Sentiment | Effet sur les positions du jour
+3 lignes COURT/MOYEN/LONG ; Horizon = libellé + bornes DTE après <br/> (`COURT<br/>0-5 jours`) ; QQQ/SPY = direction + gex entre parenthèses (`bearish (gex -0.22)`) ; Gamma dealer indice : Long/Short/Neutre/Divergent ; Sentiment : Marché ancré/Instable/Neutre/Inexploitable. Puis 1 paragraphe, 3 phrases max.
+
+## 2. Tableau de décision
+En-têtes exacts : Ticker | Cas | Position (terme technique) | Sens | Taille | Point d'attention
+Position (terme technique) = LA COLONNE LA PLUS IMPORTANTE : jamais le seul nom de stratégie — stratégie + strikes + échéance + sens d'entrée, 1 à 3 phrases. Écartés : « Aucune » en Position, « — » en Cas/Sens/Taille, motif en un mot. Sens : Haussier/Baissier/Haussier borné/Baissier borné/—. Taille : PLEINE/DEMIE/QUART/ABSTENTION. Puis 1 ligne en italique : retenues/analysées + fait marquant.
+
+## 3. Positions retenues
+1 sous-section par position : `### TICKER — Cas N : REGIME · TYPE_MUR · gamma XXX`
+Prose, pas de puces : lecture du signal chiffrée (1 phrase), position avec strikes et échéance (1 phrase), puis EN GRAS dans le fil du texte **Modulation :**, **Trajet adverse :**, **Parade :**, **Invalidation :** — 1 phrase courte chacun. Invalidation STRUCTURELLE (regime_gamma qui bascule, wall_oi qui s'érode), JAMAIS un niveau de prix. Aucune position → 1 paragraphe l'expliquant.
+
+## 4. Exclusions qui méritent un regard
+Tableau : Ticker | Motif | Lecture — Lecture = 1 à 2 phrases : ce qui bloque, quoi surveiller.
+
+## 5. Contrôle de volatilité implicite
+1 ligne de formule, puis tableau : Ticker | Mouvement journalier | En % du spot | Volatilité annualisée | Lecture, puis 1 note en italique.
+
+## 6. Garde-fous
+Tableau : Thème | Consigne — lignes `Avant d'entrer`, `Pendant la position`, `Corrélation entre positions`, `Dimensionnement` (toute ligne du jour avant `Dimensionnement`), 1 phrase par ligne. Couvrir : vérifier vol réelle et absence d'événement avant d'entrer ; relancer le pipeline tous les 2-3 jours, sortir si regime_gamma bascule ou wall_oi s'érode sur 2 relevés ; signaler si toutes les positions sont de même famille ; dimensionner petit tant que le taux de réussite par cellule n'est pas mesuré. Puis 1 ligne en italique : lecture de structure, pas un conseil d'investissement.
+""".format(matrix=_MATRIX_TABLE)
+
 
 
 # ---------------------------------------------------------------------------
@@ -408,9 +506,29 @@ SECTION_PATTERN = re.compile(r"^##\s+(?!#)(.+)$", re.MULTILINE)
 
 
 def strip_accents(text):
-    """Fold accents so section matching survives the LLM's typography."""
+    """
+    Fold typography so section matching survives what the LLM actually emits.
+
+    Accents are only half of it: models routinely substitute a non-breaking
+    hyphen (U+2011) or an en dash for the ASCII '-' in "Garde-fous", and a
+    narrow/non-breaking space for a plain one. Observed in practice -- a
+    complete report was rejected as truncated because of a single U+2011.
+    Every dash-category (Pd) codepoint folds to '-' and every space-separator
+    (Zs) to ' ', so the 6-section contract keys on the words, not the glyphs.
+    """
     decomposed = unicodedata.normalize("NFD", str(text))
-    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn").lower()
+    out = []
+    for c in decomposed:
+        cat = unicodedata.category(c)
+        if cat == "Mn":
+            continue
+        if cat == "Pd":
+            out.append("-")
+        elif cat == "Zs":
+            out.append(" ")
+        else:
+            out.append(c)
+    return "".join(out).lower()
 
 
 def split_sections(md_text):
@@ -446,9 +564,25 @@ def validate_sections(md_text):
 # Sur Anthropic, le thinking adaptatif est actif par defaut (Opus 5, Sonnet 5,
 # Opus 4.8/4.7) et partage ce budget avec la reponse : trop juste, le modele peut
 # consommer tout max_tokens en reflexion et ne produire aucun bloc texte.
-# Groq (palier gratuit) compte input + max_tokens dans sa limite de 12 000 TPM,
-# d'ou un plafond plus bas ; surchargeable par LLM_MAX_TOKENS.
+# Groq (palier gratuit) reserve input + max_tokens sur une meme limite par
+# minute -- 8 000 TPM sur gpt-oss-20b / gpt-oss-120b -- et refuse la requete
+# (413) avant tout calcul si la somme depasse. Le plafond groq n'est donc pas
+# une constante : _groq_max_tokens() le calcule a partir de la taille reelle du
+# prompt. Voir SYSTEM_PROMPT_GROQ, taille pour tenir dans ce budget.
 DEFAULT_MAX_TOKENS = {"anthropic": 24000, "groq": 4096}
+
+# Palier gratuit Groq. La marge absorbe l'ecart entre l'estimation en caracteres
+# et le vrai tokenizer ; GROQ_MIN_OUTPUT est la taille en dessous de laquelle un
+# rapport 6 sections ne tient plus et l'on prefere avertir.
+GROQ_TPM_LIMIT       = 8000
+GROQ_TPM_MARGIN      = 150
+GROQ_MIN_OUTPUT      = 2000
+GROQ_CHARS_PER_TOKEN = 3.2
+# Lignes conservees du bloc E sur Groq. Mesure : les modeles gpt-oss depensent
+# ~1500 tokens de raisonnement (non pilotables au-dela de reasoning_effort) sur
+# les ~2900 de la reponse ; sans cette coupe le rapport tient tout juste et se
+# fait tronquer un run sur deux. Voir compact_blocks_for_groq().
+GROQ_BLOC_E_ROWS     = 5
 
 
 def _resolve_max_tokens(provider):
@@ -508,23 +642,72 @@ def _call_anthropic(api_key, system_text, user_text):
     return None, None, model
 
 
+def _groq_max_tokens(system_text, user_text):
+    """
+    Fit max_tokens inside the Groq per-minute budget.
+
+    Groq rejects a call outright (413) when input + max_tokens exceeds the TPM
+    cap -- the output allowance is reserved up front, not measured after the
+    fact. A fixed max_tokens therefore fails as soon as the shortlist grows.
+    Input is estimated from character count (measured at ~3.4 chars/token on
+    this French/Markdown payload; 3.2 is used so the estimate errs high and the
+    request stays under the cap) and the remainder is handed to the response.
+    An explicit LLM_MAX_TOKENS still wins, and still gets clamped.
+    """
+    est_input = int((len(system_text) + len(user_text)) / GROQ_CHARS_PER_TOKEN)
+    budget = GROQ_TPM_LIMIT - GROQ_TPM_MARGIN - est_input
+    resolved = min(_resolve_max_tokens("groq"), budget)
+    if resolved < GROQ_MIN_OUTPUT:
+        print(
+            f"[Avertissement] Budget Groq serre : ~{est_input} tokens d'entree sur "
+            f"{GROQ_TPM_LIMIT} TPM ne laissent que {budget} tokens de sortie "
+            f"(minimum vise {GROQ_MIN_OUTPUT}). Le rapport risque d'etre tronque : "
+            f"reduire la shortlist ou passer au palier payant.",
+            file=sys.stderr,
+        )
+    return max(resolved, 512)
+
+
 def _call_groq(api_key, system_text, user_text):
     from groq import Groq
     client = Groq(api_key=api_key)
-    model = os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+    model = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
     messages = [
         {"role": "system", "content": system_text},
         {"role": "user", "content": user_text},
     ]
+    kwargs = {}
+    # gpt-oss are reasoning models: left to themselves they spend the whole
+    # allowance thinking and return an empty message (observed at 1000 tokens).
+    # "low" keeps the budget on the report. Only these models accept the param.
+    if "gpt-oss" in model:
+        kwargs["reasoning_effort"] = "low"
     for attempt in range(2):
         try:
             resp = client.chat.completions.create(
                 model=model,
                 messages=messages,
-                max_tokens=_resolve_max_tokens("groq"),
+                max_tokens=_groq_max_tokens(system_text, user_text),
                 temperature=0.2,
+                **kwargs,
             )
-            return resp.choices[0].message.content, resp.usage, model
+            choice = resp.choices[0]
+            # finish_reason="length" means the budget ran out mid-report. Say so
+            # here: downstream this surfaces only as "sections manquantes", which
+            # points at the model rather than at the token ceiling that caused it.
+            if choice.finish_reason == "length":
+                reasoning = getattr(
+                    getattr(resp.usage, "completion_tokens_details", None),
+                    "reasoning_tokens", None,
+                )
+                print(
+                    f"[Avertissement] Reponse Groq tronquee par le budget "
+                    f"(finish_reason=length, {resp.usage.completion_tokens} tokens "
+                    f"dont {reasoning if reasoning is not None else '?'} de raisonnement). "
+                    f"Le rapport sera incomplet : reduire l'entree ou passer au palier payant.",
+                    file=sys.stderr,
+                )
+            return choice.message.content, resp.usage, model
         except Exception as e:
             if attempt == 0:
                 print(f"[Avertissement] Erreur Groq ({_format_exc(e)}). Retry dans 2s...", file=sys.stderr)
@@ -926,7 +1109,13 @@ def main():
               file=sys.stderr)
 
     date_str = args.date or date.today().strftime("%d/%m/%Y")
-    macro_md = format_macro_for_prompt(header_comment, macro_blocks)
+    # Groq reserve la sortie sur le meme quota que l'entree : on allege la
+    # charge utile la moins structurante pour laisser de la place au rapport.
+    if provider == "groq":
+        prompt_blocks, block_labels = compact_blocks_for_groq(macro_blocks)
+    else:
+        prompt_blocks, block_labels = macro_blocks, BLOCK_LABELS
+    macro_md = format_macro_for_prompt(header_comment, prompt_blocks, block_labels)
 
     print(f"[info] {len(shortlist_df)} tickers dans la shortlist | "
           f"{len(macro_blocks)} blocs macro ({', '.join(sorted(macro_blocks))})")
@@ -938,7 +1127,8 @@ def main():
 
     print("[info] Appel LLM en cours...")
     try:
-        texte, usage, model_name = _call_api(provider, api_key, SYSTEM_PROMPT, user_text)
+        system_prompt = SYSTEM_PROMPT_GROQ if provider == "groq" else SYSTEM_PROMPT_DEFAULT
+        texte, usage, model_name = _call_api(provider, api_key, system_prompt, user_text)
     except Exception as e:
         print(f"[Erreur] Échec de l'appel API ({provider}) : {_format_exc(e)}", file=sys.stderr)
         sys.exit(1)
