@@ -44,6 +44,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
 import paths
+from market_cap_downloader import fetch_market_caps, normalize_ticker
 
 load_dotenv()
 
@@ -71,6 +72,10 @@ SCRAPE_MAX_WORKERS    = 5
 MAX_LISTED_DIST = 2
 LISTE_1_MAX_DIST = 1  # < 1 EM -> "liste 1" ; entre 1 et MAX_LISTED_DIST inclus -> "liste 2"
 
+# Tranches usuelles de capitalisation (USD, borne haute exclue) — informatif,
+# aucun filtre : sert a comparer le comportement des murs par tranche en backtest.
+CAP_BUCKETS = [(3e8, "micro"), (2e9, "small"), (1e10, "mid"), (2e11, "large"), (float("inf"), "mega")]
+
 # Un seul moteur, lance une fois par marche : les tables ETF sont le pendant
 # exact des tables actions (memes en-tetes, seuls le dossier et les noms de
 # fichiers changent), donc aucune logique de parsing separee n'est necessaire.
@@ -85,6 +90,7 @@ MARKETS = {
         unusual_contracts_table="unusual_options_activity_stock_contracts",
         flow_table="options_flow_stock",
         sheet_name="Wall_Validation",
+        with_market_cap=True,
         title="Wall Validation",
         subtitle="Murs actions valides par activite live (contrats actifs, activite inhabituelle, flux) + gamma flip.",
     ),
@@ -98,6 +104,7 @@ MARKETS = {
         unusual_contracts_table="unusual_options_activity_etf_contracts",
         flow_table="options_flow_etf",
         sheet_name="ETF_Wall_Validation",
+        with_market_cap=False,  # companiesmarketcap.com ne couvre que des societes, pas les ETF
         title="ETF Wall Validation",
         subtitle="Murs ETF valides par activite live (contrats actifs, activite inhabituelle, flux) + gamma flip.",
     ),
@@ -632,7 +639,7 @@ def apply_formatting(path, sheet_name, numeric_cols, date_cols, title, subtitle)
 # ---------------------------------------------------------------------------
 
 NUMERIC_EXCLUDE_COLS = (
-    "ticker", "ticker_name", "ticker_type", "wall_option_type", "wall_type",
+    "ticker", "ticker_name", "ticker_type", "wall_option_type", "wall_type", "cap_bucket",
     "wall_expiration", "call_wall_expiration", "put_wall_expiration",
 )
 DATE_COLS = ["wall_expiration", "call_wall_expiration", "put_wall_expiration"]
@@ -677,7 +684,23 @@ def run_market(cfg, session):
 
     result["gamma_flip"] = [gamma_flip_map.get((t, e), np.nan) for t, e in zip(result["ticker"], result["wall_expiration"])]
 
-    out = result[FINAL_COLUMNS + ["gamma_flip"]].copy()
+    columns = FINAL_COLUMNS + ["gamma_flip"]
+    if cfg["with_market_cap"]:
+        caps = fetch_market_caps().set_index("ticker")["capitalisation"]
+        result["capitalisation"] = normalize_ticker(result["ticker"]).map(caps)
+        found = result.loc[result["capitalisation"].notna(), "ticker"].nunique()
+        print(f"[info] Capitalisation trouvee pour {found}/{result['ticker'].nunique()} ticker(s)")
+        result["cap_bucket"] = pd.cut(
+            result["capitalisation"],
+            bins=[0] + [limit for limit, _ in CAP_BUCKETS],
+            labels=[label for _, label in CAP_BUCKETS],
+            right=False,
+        ).astype(object).where(result["capitalisation"].notna(), "inconnue")
+        # Meme position que dans le code SAS de reference : juste apres ticker_name.
+        pos = columns.index("ticker_name") + 1
+        columns[pos:pos] = ["capitalisation", "cap_bucket"]
+
+    out = result[columns].copy()
     out = out.round(2)  # 2 decimales sur toutes les colonnes numeriques (flags/comptes inclus, sans effet)
     return out
 

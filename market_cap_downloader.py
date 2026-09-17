@@ -1,59 +1,77 @@
+"""
+market_cap_downloader.py — capitalisation boursiere des actions.
+
+Source : export CSV unique de companiesmarketcap.com (~11 000 societes, en
+USD). Yahoo Finance (yfinance) est inutilisable depuis le reseau de
+l'entreprise : API query1/query2 bloquees et proxy TLS. Le dernier
+telechargement reussi est conserve dans market_cap.csv et sert de repli si le
+site ne repond pas.
+
+Usage manuel (rafraichir market_cap.csv) :  python market_cap_downloader.py
+"""
+
+import sys
+from datetime import datetime
+from io import BytesIO
+
 import pandas as pd
-import yfinance as yf
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import requests
 
 import paths
 
-DOWNLOADS_DIR = paths.DOWNLOADS_DIR
+SOURCE_URL = "https://companiesmarketcap.com/?download=csv"
 OUTPUT_FILE = paths.MARKET_CAP_CSV
 
-def input_file(basename):
-    """Resolve an input CSV in the downloads folder, or None if absent."""
-    path = DOWNLOADS_DIR / f"{basename}.csv"
-    return path if path.exists() else None
 
-def fetch_cap(ticker):
+def normalize_ticker(series):
+    """Cle de rapprochement : BRK.B (OptionCharts) et BRK-B (export) doivent coincider."""
+    return series.astype(str).str.strip().str.upper().str.replace(".", "-", regex=False)
+
+
+def download():
+    resp = requests.get(SOURCE_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+    resp.raise_for_status()
+    df = pd.read_csv(BytesIO(resp.content), encoding_errors="replace")
+    df = df.rename(columns={"Symbol": "ticker", "marketcap": "capitalisation"})
+    missing = {"ticker", "capitalisation"} - set(df.columns)
+    if missing:
+        raise ValueError(f"colonnes absentes de l'export : {sorted(missing)}")
+    return df
+
+
+def fetch_market_caps():
+    """
+    DataFrame (ticker normalise, capitalisation en USD). Ne leve jamais :
+    telechargement -> repli sur market_cap.csv -> DataFrame vide.
+    """
     try:
-        stock = yf.Ticker(ticker)
-        # Using fast_info first as it is much faster and less prone to rate limiting
-        fast_info = getattr(stock, "fast_info", {}) or {}
-        cap = fast_info.get("market_cap")
-        if cap is None:
-            info = getattr(stock, "info", {}) or {}
-            cap = info.get("marketCap")
-        return {"ticker": ticker, "capitalisation": cap}
+        df = download()
+        df.to_csv(OUTPUT_FILE, index=False)
     except Exception as e:
-        print(f"[warning] Failed to fetch {ticker}: {e}")
-        return {"ticker": ticker, "capitalisation": None}
+        if not OUTPUT_FILE.exists():
+            print(f"[warning] Capitalisation indisponible ({e}) et aucun cache {paths.relative(OUTPUT_FILE)}.")
+            return pd.DataFrame(columns=["ticker", "capitalisation"])
+        cached_on = datetime.fromtimestamp(OUTPUT_FILE.stat().st_mtime).strftime("%Y-%m-%d")
+        print(f"[warning] Telechargement de la capitalisation echoue ({e}) : "
+              f"repli sur {paths.relative(OUTPUT_FILE)} du {cached_on}.")
+        df = pd.read_csv(OUTPUT_FILE)
+
+    # Un meme symbole peut exister sur plusieurs places : les tickers
+    # OptionCharts sont des cotations US, on privilegie donc la ligne US.
+    if "country" in df.columns:
+        df = df.assign(_us=df["country"].eq("United States")).sort_values("_us", ascending=False, kind="stable")
+    out = pd.DataFrame({
+        "ticker": normalize_ticker(df["ticker"]),
+        "capitalisation": pd.to_numeric(df["capitalisation"], errors="coerce"),
+    })
+    return out.dropna(subset=["capitalisation"]).drop_duplicates("ticker").reset_index(drop=True)
+
 
 def main():
-    latest = input_file("most_active_stock_options")
-    if not latest:
-        print(f"No most_active_stock_options.csv found in {DOWNLOADS_DIR}.")
-        return
+    caps = fetch_market_caps()
+    print(f"[ok] {len(caps)} capitalisation(s) disponibles ({paths.relative(OUTPUT_FILE)}).")
+    return 0 if len(caps) else 1
 
-    print(f"Reading tickers from {latest}...")
-    df = pd.read_csv(latest)
-    if "ticker" not in df.columns:
-        print("No 'ticker' column found in the input file.")
-        return
-
-    tickers = df["ticker"].dropna().unique()
-    print(f"Found {len(tickers)} unique tickers. Fetching market caps concurrently...")
-
-    results = []
-    # Using multiple threads to avoid long sequential timeouts if yahoo finance is slow
-    with ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {executor.submit(fetch_cap, t): t for t in tickers}
-        
-        for future in as_completed(futures):
-            res = future.result()
-            if res["capitalisation"] is not None and pd.notna(res["capitalisation"]):
-                results.append(res)
-    
-    out_df = pd.DataFrame(results, columns=["ticker", "capitalisation"])
-    out_df.to_csv(OUTPUT_FILE, index=False)
-    print(f"\n[ok] Successfully saved {len(out_df)} market caps to {OUTPUT_FILE}.")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
