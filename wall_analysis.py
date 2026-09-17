@@ -1,9 +1,35 @@
 """
-wall_analysis.py — Option Charts Wall & Flow Analysis Engine v5
-Synchronized with SAS PROC SQL reference implementation (proc_v5.sql).
+wall_analysis.py — Option Charts Wall Validation Engine
+Synchronized with the user's SAS PROC SQL reference implementation (2026-09-03).
+
+Replaces the earlier v5 ATTAQUE/DEFENSE gamma-camp engine with a simpler,
+SAS-verified wall validation strategy:
+  1. Call wall / put wall = the contract with the highest open interest within
+     30% of spot (highest_open_interest_*_options_contracts.csv).
+  2. Tickers are kept only if liquid enough (options_volume >= 50,000 and
+     ticker-level open_interest >= 1,000,000) and at least one wall survives
+     the 30% distance re-check.
+  3. Each wall is validated against same-contract activity: is it currently
+     among the most active contracts, does it show up in unusual options
+     activity, and what does the same-contract options flow look like
+     (bullish / bearish / neutral notional split).
+  4. Distance to the wall is normalized by the 1-day expected move
+     (underlying_price * iv_30d / sqrt(252)); near_wall = within 1 EM and
+     under 21 DTE.
+  5. gamma_flip (Zero Gamma) is fetched live per ticker/expiration and
+     appended as an extra column — informative only, not part of the SAS
+     reference.
+
+The same engine runs twice, once per market (see MARKETS below): once on the
+stock tables in optioncharts_downloads/, once on the equivalent ETF tables in
+optioncharts_etf_downloads/ (identical column schema on both sides, only the
+file names/directory differ) — each market gets its own sheet in
+wall_analysis_output.xlsx. One row per wall (a ticker can contribute a
+CALL_WALL row, a PUT_WALL row, or both). Output columns and order match the
+reference file (Resultat SAS.xlsx) exactly, plus gamma_flip appended at the
+end.
 """
 
-import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -21,89 +47,120 @@ import paths
 
 load_dotenv()
 
-# Global parameters and threshold constants matching Module 0 of proc_v5.sql.
-# File locations live in paths.py — see that module for the outputs/ layout.
-DOWNLOADS_DIR       = paths.DOWNLOADS_DIR
-MARKET_CAP_FILE     = paths.MARKET_CAP_CSV
-OUTPUT_XLSX         = paths.WALL_XLSX
-HISTORY_FILE        = paths.WALL_HISTORY_CSV
-SHORTLIST_CSV       = paths.SHORTLIST_CSV
+DOWNLOADS_DIR  = paths.DOWNLOADS_DIR
+OUTPUT_XLSX    = paths.WALL_XLSX
+HISTORY_FILE   = paths.WALL_HISTORY_CSV
+SHORTLIST_CSV  = paths.SHORTLIST_CSV
 
-MIN_PREMIUM         = 100_000
-MAX_DTE             = 60
-SWEEP_ONLY          = False
-BLOCK_ONLY          = False
+# Module 0 — thresholds (proc SAS constants)
+MAX_STRIKE_DIST_PCT  = 30        # oi_contracts_near_spot / post-selection re-check
+MIN_OPT_VOLUME       = 50_000    # structure_inputs_pertinent quality filter
+MIN_OPEN_INTEREST    = 1_000_000
+NEAR_WALL_DTE_MAX     = 21
+JOIN_STRIKE_DECIMALS = 2
 
-MIN_CAP             = 10_000_000_000
-MIN_OPT_VOL         = 50_000
-MIN_OI              = 1_000_000
-
-MAX_WALL_DTE        = 60
-NEAR_EM_MULT        = 1.5
-NEAR_DTE_MAX        = 21
-
-MIN_TIME_VALUE_PCT  = 5
-DROP_STOCK_PROXY    = True
-
-SIDE_THRESHOLD      = 0.6
-DECAY_EM            = 2
-MIN_FLUX_VERDICT    = 3
-MIN_FLUX_GAMMA      = 8        # stricter sample threshold, gamma channel only
-EM_MULTIPLIER       = 5
-
-# v4 Parameter additions
-TD_RATIO            = 0.6904   # 252/365, calendar -> trading days
-P_TOUCH_MIN         = 0.60
-USE_GAMMA_WEIGHT    = True
-BASE_VERDICT        = "GAMMA"  # "GAMMA" or "DOLLAR"
-ACTIONABLE_MIN_FLOW = 2_000_000
-
-# Max pain / gamma flip scraping parameters
+# Gamma flip scraping parameters
 OPTIONCHARTS_EMAIL    = os.environ.get("OPTIONCHARTS_EMAIL", "")
 OPTIONCHARTS_PASSWORD = os.environ.get("OPTIONCHARTS_PASSWORD", "")
 BASE_URL              = "https://optioncharts.io"
 LOGIN_PAGE_URL        = f"{BASE_URL}/users/sign_in"
-SCRAPE_MAX_WORKERS    = 5      # concurrent tickers scraped for max pain + gamma flip
+SCRAPE_MAX_WORKERS    = 5
+
+# norm_distance_to_wall <= MAX_LISTED_DIST est le seul critere d'affichage :
+# au-dela, le mur est juge trop loin du spot pour etre suivi.
+MAX_LISTED_DIST = 2
+LISTE_1_MAX_DIST = 1  # < 1 EM -> "liste 1" ; entre 1 et MAX_LISTED_DIST inclus -> "liste 2"
+
+# Un seul moteur, lance une fois par marche : les tables ETF sont le pendant
+# exact des tables actions (memes en-tetes, seuls le dossier et les noms de
+# fichiers changent), donc aucune logique de parsing separee n'est necessaire.
+MARKETS = {
+    "stock": dict(
+        downloads_dir=paths.DOWNLOADS_DIR,
+        ticker_table="most_active_stock_options",
+        high_iv_table="high_iv_rank_stocks",
+        low_iv_table="low_iv_rank_stocks",
+        oi_contracts_table="highest_open_interest_stock_options_contracts",
+        active_contracts_table="most_active_stock_options_contracts",
+        unusual_contracts_table="unusual_options_activity_stock_contracts",
+        flow_table="options_flow_stock",
+        sheet_name="Wall_Validation",
+        title="Wall Validation",
+        subtitle="Murs actions valides par activite live (contrats actifs, activite inhabituelle, flux) + gamma flip.",
+    ),
+    "etf": dict(
+        downloads_dir=paths.ETF_DOWNLOADS_DIR,
+        ticker_table="most_active_etf_options",
+        high_iv_table="high_iv_rank_etfs",
+        low_iv_table="low_iv_rank_etfs",
+        oi_contracts_table="highest_open_interest_etf_options_contracts",
+        active_contracts_table="most_active_etf_options_contracts",
+        unusual_contracts_table="unusual_options_activity_etf_contracts",
+        flow_table="options_flow_etf",
+        sheet_name="ETF_Wall_Validation",
+        title="ETF Wall Validation",
+        subtitle="Murs ETF valides par activite live (contrats actifs, activite inhabituelle, flux) + gamma flip.",
+    ),
+}
+
+FINAL_COLUMNS = [
+    "ticker", "ticker_name", "liste", "norm_distance_to_wall", "near_wall", "wall_option_type",
+    "wall_strike", "wall_dte", "wall_expiration", "wall_oi", "underlying_price",
+    "distance_to_wall_pct", "active_contract_flag", "unusual_contract_flag", "wall_flow_flag",
+    "active_volume_oi_ratio", "unusual_volume_oi_ratio", "wall_flow_total_value",
+    "wall_bullish_flow_value", "wall_bearish_flow_value", "wall_neutral_flow_value",
+    "wall_flow_count", "wall_max_single_flow_value", "ratio_ad", "implied_volatility_30d", "iv_rank",
+    "expected_move_1d", "ticker_type", "volume_put_call_ratio", "open_interest",
+    "open_interest_put_call_ratio", "high_iv_rank_flag", "low_iv_rank_flag", "options_volume",
+    "highest_call_oi_strike", "max_call_oi", "call_wall_dte", "call_wall_expiration",
+    "call_wall_distance_pct", "highest_put_oi_strike", "max_put_oi", "put_wall_dte",
+    "put_wall_expiration", "put_wall_distance_pct", "wall_type", "iv_30d_decimal",
+    "distance_to_wall", "abs_distance_to_wall",
+]
 
 
-# Utility helpers for text parsing, date normalization, column stripping, and safe selection.
-def log_filter(label, before, after):
-    print(f"[filter] {label}: {before} -> {after}")
-
+# ---------------------------------------------------------------------------
+# Parsing helpers
+# ---------------------------------------------------------------------------
 
 def parse_numeric(series):
-    s = series.astype(str).str.replace(",", "", regex=False).str.replace("$", "", regex=False).str.strip()
+    """Coerce to float, tolerating '$', ',' and '%' as optionchart's exports use them."""
+    s = (
+        pd.Series(series).astype(str)
+        .str.replace(",", "", regex=False)
+        .str.replace("$", "", regex=False)
+        .str.replace("%", "", regex=False)
+        .str.strip()
+    )
     return pd.to_numeric(s, errors="coerce")
+
+
+def parse_percent_to_decimal(series):
+    """'32.68%' -> 0.3268, matching the SAS reference's iv_30d_decimal convention."""
+    return parse_numeric(series) / 100.0
 
 
 def normalize_date(series):
     return pd.to_datetime(series, errors="coerce").dt.strftime("%Y-%m-%d")
 
 
-def strip_columns(df):
-    df.columns = df.columns.str.strip()
-    for col in df.columns:
-        if pd.api.types.is_string_dtype(df[col]) or df[col].dtype == object:
-            df[col] = df[col].astype(str).str.strip()
-    return df
-
-
-def select_cols(df, cols):
-    return df.reindex(columns=cols)
-
-
-def input_file(basename):
-    """Resolve an input CSV in the downloads folder, or fail loudly."""
-    path = os.path.join(DOWNLOADS_DIR, f"{basename}.csv")
+def input_file(basename, downloads_dir=DOWNLOADS_DIR):
+    path = os.path.join(downloads_dir, f"{basename}.csv")
     if not os.path.exists(path):
-        raise FileNotFoundError(f"No file matching '{basename}.csv' in {DOWNLOADS_DIR}")
+        raise FileNotFoundError(f"No file matching '{basename}.csv' in {downloads_dir}")
     return path
 
 
-def norm_cdf(x):
-    """Standard normal cumulative distribution function using math.erf."""
-    return 0.5 * (1.0 + np.vectorize(math.erf)(x / np.sqrt(2.0)))
+def load_table(basename, downloads_dir=DOWNLOADS_DIR):
+    df = pd.read_csv(input_file(basename, downloads_dir), on_bad_lines="skip")
+    df.columns = df.columns.str.strip()
+    return df
 
+
+# ---------------------------------------------------------------------------
+# Gamma flip scraping (login + async gamma-exposure table). Max pain is
+# dropped: it is not part of the SAS reference and was not requested.
+# ---------------------------------------------------------------------------
 
 def get_authenticity_token(session):
     resp = session.get(LOGIN_PAGE_URL, timeout=15)
@@ -118,12 +175,10 @@ def get_csrf_token(session):
     resp = session.get(BASE_URL, timeout=15)
     resp.raise_for_status()
     match = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', resp.text)
-    if match:
-        return match.group(1)
-    return None
+    return match.group(1) if match else None
 
 
-def get_max_pain_session():
+def get_gamma_flip_session():
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -153,15 +208,14 @@ def get_max_pain_session():
             resp = session.post(LOGIN_PAGE_URL, data=payload, timeout=15, allow_redirects=True)
             resp.raise_for_status()
             if "/users/sign_out" in resp.text or "is_user_premium" in resp.text:
-                print("[login] Successfully logged in for max pain scraping.")
+                print("[login] Successfully logged in for gamma flip scraping.")
             else:
-                print("[warning] Max pain login may have failed; continuing anyway.")
+                print("[warning] Gamma flip login may have failed; continuing anyway.")
         except Exception as e:
-            print(f"[warning] Could not log in for max pain scraping ({e}); continuing without login.")
+            print(f"[warning] Could not log in for gamma flip scraping ({e}); continuing without login.")
     else:
-        print("[warning] OPTIONCHARTS_EMAIL/PASSWORD not set; max pain scraping may fail if login is required.")
+        print("[warning] OPTIONCHARTS_EMAIL/PASSWORD not set; gamma flip scraping may fail if login is required.")
 
-    # Grab a fresh CSRF token for subsequent AJAX calls
     csrf = get_csrf_token(session)
     if csrf:
         session.headers.update({
@@ -175,72 +229,11 @@ def get_max_pain_session():
     return session
 
 
-def fetch_max_pain(ticker, exp_date, session):
-    if pd.isna(exp_date):
-        return np.nan
-
-    date_str = pd.to_datetime(exp_date).strftime("%Y-%m-%d")
-    # Use the async endpoint that returns the multi expiry summary table with Max Pain
-    url = f"{BASE_URL}/async/multi_expiry_summary_table?ticker={ticker}"
-
-    try:
-        resp = session.get(url, timeout=15)
-        resp.raise_for_status()
-    except Exception as e:
-        print(f"[warning] Failed to fetch {url} for max pain: {e}")
-        return np.nan
-
-    html = resp.text
-
-    date_patterns = [
-        rf'expiration_dates={re.escape(date_str)}:[wm]',
-        rf'expiration_dates={re.escape(date_str)}%3A[wm]',
-        rf'expiration_dates={re.escape(date_str)}',
-    ]
-
-    row_html = None
-    for pattern in date_patterns:
-        match = re.search(pattern, html, re.IGNORECASE)
-        if match:
-            pos = match.start()
-            tr_start = html.rfind('<tr', 0, pos)
-            tr_end = html.find('</tr>', pos)
-            if tr_start != -1 and tr_end != -1:
-                row_html = html[tr_start:tr_end + 5]
-                break
-
-    if not row_html:
-        debug_path = paths.DEBUG_DIR / f"max_pain_{ticker}.html"
-        with open(debug_path, "w", encoding="utf-8") as f:
-            f.write(html)
-        print(f"[warning] No expiration row found for {ticker} {date_str} (debug saved to {debug_path})")
-        return np.nan
-
-    tds = re.findall(r'<td[^>]*>(.*?)</td>', row_html, re.DOTALL)
-
-    if len(tds) < 10:
-        print(f"[warning] Not enough columns in row for {ticker} {date_str} (found {len(tds)})")
-        return np.nan
-
-    max_pain_html = tds[9]
-    max_pain_text = re.sub(r'<[^>]+>', '', max_pain_html).strip()
-
-    if not max_pain_text:
-        return np.nan
-
-    try:
-        return float(max_pain_text.replace(',', '').replace('$', ''))
-    except ValueError:
-        print(f"[warning] Could not parse max pain '{max_pain_text}' for {ticker} {date_str}")
-        return np.nan
-
-
 def fetch_gamma_flip(ticker, exp_date, session):
     if pd.isna(exp_date):
         return np.nan
 
     date_str = pd.to_datetime(exp_date).strftime("%Y-%m-%d")
-    # Use the async endpoint that renders the gamma exposure summary table (incl. Gamma Flip / Zero Gamma)
     url = (
         f"{BASE_URL}/async/options_charts/gamma_exposure"
         f"?expiration_dates={date_str}&option_type=all&strike_range=all"
@@ -255,7 +248,6 @@ def fetch_gamma_flip(ticker, exp_date, session):
         return np.nan
 
     html = resp.text
-
     row_match = re.search(r'<th>\s*Gamma Flip \(Zero Gamma\)', html, re.IGNORECASE)
     td_match = re.search(r'<td[^>]*>(.*?)</td>', html[row_match.end():], re.DOTALL) if row_match else None
 
@@ -267,10 +259,8 @@ def fetch_gamma_flip(ticker, exp_date, session):
         return np.nan
 
     gamma_flip_text = re.sub(r'<[^>]+>', '', td_match.group(1)).strip()
-
     if not gamma_flip_text:
         return np.nan
-
     try:
         return float(gamma_flip_text.replace(',', '').replace('$', ''))
     except ValueError:
@@ -278,707 +268,430 @@ def fetch_gamma_flip(ticker, exp_date, session):
         return np.nan
 
 
-# Module 0: Loads and cleans all CSV inputs from the downloads folder and market cap file.
-def load_inputs():
-    names = {
-        "ticker":   "most_active_stock_options",
-        "contract": "most_active_stock_options_contracts",
-        "oi":       "highest_open_interest_stock_options_contracts",
-        "high_iv":  "high_iv_rank_stocks",
-        "low_iv":   "low_iv_rank_stocks",
-        "unusual":  "unusual_options_activity_stock_contracts",
-        "flow":     "options_flow_stock",
-    }
-    dfs = {k: strip_columns(pd.read_csv(input_file(v), on_bad_lines="skip")) for k, v in names.items()}
-    if os.path.exists(MARKET_CAP_FILE):
-        cap_df = strip_columns(pd.read_csv(MARKET_CAP_FILE, on_bad_lines="skip"))
-    else:
-        print(f"[warning] {MARKET_CAP_FILE} not found — capitalisation filter skipped.")
-        cap_df = pd.DataFrame(columns=["ticker", "capitalisation"])
-    return dfs["ticker"], dfs["contract"], dfs["oi"], dfs["high_iv"], dfs["low_iv"], dfs["unusual"], dfs["flow"], cap_df
+# ---------------------------------------------------------------------------
+# 1. base_ticker_inputs — most_active_stock_options.csv
+# ---------------------------------------------------------------------------
+
+def load_base_ticker_inputs(cfg):
+    df = load_table(cfg["ticker_table"], cfg["downloads_dir"])
+    return pd.DataFrame({
+        "ticker": df["Ticker"].astype(str).str.strip().str.upper(),
+        "ticker_type": df["Type"],
+        "ticker_name": df["Name"],
+        "underlying_price": parse_numeric(df["Price"]),
+        "implied_volatility_30d": parse_percent_to_decimal(df["Implied Volatility (30d)"]),
+        "iv_rank": df["IV Rank"],  # kept as raw text (e.g. "22.51%"), matches the reference
+        "options_volume": parse_numeric(df["Option Volume"]),
+        "volume_put_call_ratio": parse_numeric(df["Volume Put-Call Ratio"]),
+        "open_interest": parse_numeric(df["Open Interest"]),
+        "open_interest_put_call_ratio": parse_numeric(df["Open Interest Put-Call Ratio"]),
+    })
 
 
-# Module 1: Filters raw options flow by DTE, execution type, missing value, and premium threshold.
-def build_flow_base(flow_df):
-    f = flow_df.copy()
-    f["option_type"] = f["option_type"].astype(str).str.upper().str.strip()
-    f["sentiment"]   = f["sentiment"].astype(str).str.lower().str.strip()
-    f["flow_type"]   = f["type"].astype(str).str.upper().str.strip()
+# ---------------------------------------------------------------------------
+# 2/3. high_iv_flag / low_iv_flag — high_iv_rank_stocks.csv / low_iv_rank_stocks.csv
+# ---------------------------------------------------------------------------
 
-    f["is_sweep"] = f["flow_type"].str.contains("SWEEP", na=False)
-    f["is_block"] = f["flow_type"].str.contains("BLOCK", na=False)
-    f["total_value_num"] = parse_numeric(f["total_value"])
-
-    before = len(f)
-    f = f[f["total_value_num"].notna()]
-    log_filter("drop missing total_value_num", before, len(f))
-
-    before = len(f)
-    f = f[f["total_value_num"] >= MIN_PREMIUM]
-    log_filter("min_premium", before, len(f))
-
-    before = len(f)
-    f = f[f["dte"].isna() | (f["dte"] <= MAX_DTE)]
-    log_filter("dte <= max_dte", before, len(f))
-
-    if SWEEP_ONLY:
-        before = len(f)
-        f = f[f["is_sweep"]]
-        log_filter("sweep_only", before, len(f))
-    if BLOCK_ONLY:
-        before = len(f)
-        f = f[f["is_block"]]
-        log_filter("block_only", before, len(f))
-
-    f["signal_id"] = np.arange(1, len(f) + 1)
-    return f.reset_index(drop=True)
+def load_iv_rank_flag(basename, flag_col, downloads_dir=DOWNLOADS_DIR):
+    df = load_table(basename, downloads_dir)
+    tickers = df["Ticker"].astype(str).str.strip().str.upper().drop_duplicates()
+    return pd.DataFrame({"ticker": tickers, flag_col: 1})
 
 
-# Module 2: Computes top call and put wall candidates per ticker based on open interest and spot proximity.
-def build_walls(oi_df, ticker_df):
-    oi = oi_df.copy()
-    oi["option_type"] = oi["option_type"].astype(str).str.upper().str.strip()
-    oi = oi.merge(ticker_df[["ticker", "underlying_price"]], on="ticker", how="inner")
+# ---------------------------------------------------------------------------
+# 4/5. call_wall / put_wall — highest_open_interest_stock_options_contracts.csv
+# ---------------------------------------------------------------------------
+
+def build_walls(ticker_inputs, cfg):
+    oi = load_table(cfg["oi_contracts_table"], cfg["downloads_dir"]).rename(columns={
+        "Ticker": "ticker", "Call/Put": "option_type", "Strike": "strike",
+        "DTE": "dte", "Expiration": "expiration", "Open Interest": "open_interest",
+    })
+    oi["ticker"] = oi["ticker"].astype(str).str.strip().str.upper()
+    oi["option_type"] = oi["option_type"].astype(str).str.strip().str.upper()
+    oi["strike"] = parse_numeric(oi["strike"])
+    oi["dte"] = parse_numeric(oi["dte"])
+    oi["open_interest"] = parse_numeric(oi["open_interest"])
+    oi["expiration"] = normalize_date(oi["expiration"])
+
+    oi = oi.merge(ticker_inputs[["ticker", "underlying_price"]], on="ticker", how="left")
     oi["strike_distance_pct"] = (oi["strike"] - oi["underlying_price"]).abs() / oi["underlying_price"] * 100
+    oi = oi[oi["strike_distance_pct"] <= MAX_STRIKE_DIST_PCT]
 
-    before = len(oi)
-    oi = oi[(oi["underlying_price"] > 0) & (oi["dte"] <= MAX_WALL_DTE)]
-    log_filter("max_wall_dte", before, len(oi))
+    oi_sorted = oi.sort_values(["ticker", "open_interest"], ascending=[True, False])
 
-    top = oi.sort_values(["ticker", "option_type", "open_interest"], ascending=[True, True, False]).groupby(["ticker", "option_type"], as_index=False).head(1)
-
-    call = top[top["option_type"] == "CALL"].rename(columns={
-        "strike": "call_wall_strike", "open_interest": "call_wall_oi", "dte": "call_wall_dte", "expiration_date": "call_wall_exp"
-    })[["ticker", "call_wall_strike", "call_wall_oi", "call_wall_dte", "call_wall_exp"]]
-
-    put = top[top["option_type"] == "PUT"].rename(columns={
-        "strike": "put_wall_strike", "open_interest": "put_wall_oi", "dte": "put_wall_dte", "expiration_date": "put_wall_exp"
-    })[["ticker", "put_wall_strike", "put_wall_oi", "put_wall_dte", "put_wall_exp"]]
-
+    call = (
+        oi_sorted[oi_sorted["option_type"] == "CALL"]
+        .groupby("ticker", as_index=False).first()
+        [["ticker", "strike", "open_interest", "dte", "expiration", "strike_distance_pct"]]
+        .rename(columns={
+            "strike": "highest_call_oi_strike", "open_interest": "max_call_oi",
+            "dte": "call_wall_dte", "expiration": "call_wall_expiration",
+            "strike_distance_pct": "call_wall_distance_pct",
+        })
+    )
+    put = (
+        oi_sorted[oi_sorted["option_type"] == "PUT"]
+        .groupby("ticker", as_index=False).first()
+        [["ticker", "strike", "open_interest", "dte", "expiration", "strike_distance_pct"]]
+        .rename(columns={
+            "strike": "highest_put_oi_strike", "open_interest": "max_put_oi",
+            "dte": "put_wall_dte", "expiration": "put_wall_expiration",
+            "strike_distance_pct": "put_wall_distance_pct",
+        })
+    )
     return call.merge(put, on="ticker", how="outer")
 
 
-# Module 3: Joins ticker metrics, market cap, volatility regimes, contract liquidity, and wall candidates.
-def enrich_flow(flow_base, ticker_df, walls_df, cap_df, high_iv_df, low_iv_df, contract_df, unusual_df):
-    t = ticker_df.rename(columns={"open_interest": "ticker_oi"})
-    t_cols = ["ticker", "ticker_name", "ticker_type", "underlying_price", "implied_volatility_30d", "iv_rank", "options_volume", "ticker_oi", "volume_put_call_ratio", "open_interest_put_call_ratio"]
-    t = t.reindex(columns=t_cols)
+# ---------------------------------------------------------------------------
+# 6. structure_inputs
+# ---------------------------------------------------------------------------
 
-    hi = high_iv_df[["ticker"]].drop_duplicates().assign(high_iv_flag=True)
-    lo = low_iv_df[["ticker"]].drop_duplicates().assign(low_iv_flag=True)
-
-    c = contract_df.copy()
-    c["option_type"] = c["option_type"].astype(str).str.upper().str.strip()
-    c["strike_r"] = c["strike"].round(2)
-    c["exp_date_norm"] = normalize_date(c["expiration_date"])
-    c = c.rename(columns={"options_volume": "contract_volume", "open_interest": "contract_oi"})
-    c["contract_vol_oi"] = np.where(c["contract_oi"] > 0, c["contract_volume"] / c["contract_oi"], np.nan)
-    c = c[["ticker", "option_type", "strike_r", "exp_date_norm", "contract_volume", "contract_oi", "contract_vol_oi"]].drop_duplicates(["ticker", "option_type", "strike_r", "exp_date_norm"])
-
-    u = unusual_df.copy()
-    u["option_type"] = u["option_type"].astype(str).str.upper().str.strip()
-    u["strike_r"] = u["strike"].round(2)
-    u["exp_date_norm"] = normalize_date(u["expiration_date"])
-    u = u.rename(columns={"options_volume": "unusual_volume", "open_interest": "unusual_oi"})
-    u["unusual_vol_oi"] = np.where(u["unusual_oi"] > 0, u["unusual_volume"] / u["unusual_oi"], np.nan)
-    u["unusual_flag"] = True
-    u = u[["ticker", "option_type", "strike_r", "exp_date_norm", "unusual_flag", "unusual_vol_oi"]].drop_duplicates(["ticker", "option_type", "strike_r", "exp_date_norm"])
-
-    f = flow_base.copy()
-    f["strike_r"] = f["strike"].round(2)
-    f["exp_date_norm"] = normalize_date(f["expiration_date"])
-    f = f.merge(t, on="ticker", how="inner")
-
-    before = len(f)
-    f = f[(f["options_volume"] >= MIN_OPT_VOL) & (f["ticker_oi"] >= MIN_OI)]
-    log_filter("ticker quality (opt_vol, ticker_oi)", before, len(f))
-
-    if not cap_df.empty and cap_df["capitalisation"].notna().any():
-        f = f.merge(cap_df[["ticker", "capitalisation"]], on="ticker", how="left")
-        before = len(f)
-        f = f[f["capitalisation"].notna() & (f["capitalisation"] >= MIN_CAP)]
-        log_filter("capitalisation >= min_cap", before, len(f))
-    else:
-        f["capitalisation"] = np.nan
-
-    f = f.merge(hi, on="ticker", how="left").merge(lo, on="ticker", how="left")
-    f["high_iv_flag"] = f["high_iv_flag"].fillna(False).astype(bool)
-    f["low_iv_flag"]  = f["low_iv_flag"].fillna(False).astype(bool)
-
-    f = f.merge(walls_df, on="ticker", how="left")
-    f = f.merge(c, on=["ticker", "option_type", "strike_r", "exp_date_norm"], how="left")
-    f = f.merge(u, on=["ticker", "option_type", "strike_r", "exp_date_norm"], how="left")
-    f["unusual_flag"] = f["unusual_flag"].fillna(False).astype(bool)
-
-    return f
+def build_structure_inputs(ticker_inputs, high_iv, low_iv, walls):
+    s = ticker_inputs.merge(high_iv, on="ticker", how="left")
+    s = s.merge(low_iv, on="ticker", how="left")
+    s["high_iv_rank_flag"] = s["high_iv_rank_flag"].fillna(0).astype(int)
+    s["low_iv_rank_flag"] = s["low_iv_rank_flag"].fillna(0).astype(int)
+    return s.merge(walls, on="ticker", how="left")
 
 
-# Module 4: Computes time value, expected move, selects wall, and calculates v4 reach probability (p_touch).
-def compute_indicators_and_select_wall(df):
-    df = df.copy()
+# ---------------------------------------------------------------------------
+# 7. structure_inputs_pertinent — quality filter + wall re-validation
+# ---------------------------------------------------------------------------
 
-    is_call = df["option_type"] == "CALL"
-    df["intrinsic_value"] = np.where(is_call, np.maximum(0, df["underlying_price"] - df["strike"]), np.maximum(0, df["strike"] - df["underlying_price"]))
-    df["time_value"] = df["average_price"] - df["intrinsic_value"]
-    df["time_value_pct"] = np.where(df["average_price"] > 0, df["time_value"] / df["average_price"] * 100, np.nan)
-    df["is_stock_proxy"] = df["time_value_pct"].notna() & (df["time_value_pct"] < MIN_TIME_VALUE_PCT)
+def filter_pertinent(s):
+    s = s.copy()
 
-    iv_dec = df["implied_volatility_30d"] / 100
-    df["expected_move_1d"] = np.where((df["underlying_price"] > 0) & (iv_dec > 0), df["underlying_price"] * iv_dec / np.sqrt(252), np.nan)
+    before = len(s)
+    s = s[s["highest_call_oi_strike"].notna() | s["highest_put_oi_strike"].notna()]
+    _log("has at least one wall", before, len(s))
 
-    df["_nd_call"] = np.nan
-    df["_nd_put"]  = np.nan
-    em_pos   = df["expected_move_1d"] > 0
-    has_call = df["call_wall_strike"].notna()
-    has_put  = df["put_wall_strike"].notna()
+    before = len(s)
+    s = s[~((s["options_volume"] < MIN_OPT_VOLUME) | (s["open_interest"] < MIN_OPEN_INTEREST))]
+    _log("quality (options_volume, open_interest)", before, len(s))
 
-    df.loc[em_pos & has_call, "_nd_call"] = (df.loc[em_pos & has_call, "underlying_price"] - df.loc[em_pos & has_call, "call_wall_strike"]).abs() / df.loc[em_pos & has_call, "expected_move_1d"]
-    df.loc[em_pos & has_put, "_nd_put"]   = (df.loc[em_pos & has_put, "underlying_price"] - df.loc[em_pos & has_put, "put_wall_strike"]).abs() / df.loc[em_pos & has_put, "expected_move_1d"]
+    has_call = s["highest_call_oi_strike"].notna()
+    call_dist = (s["highest_call_oi_strike"] - s["underlying_price"]).abs() / s["underlying_price"] * 100
+    drop_call = has_call & (call_dist > MAX_STRIKE_DIST_PCT)
+    call_cols = ["highest_call_oi_strike", "max_call_oi", "call_wall_dte", "call_wall_expiration", "call_wall_distance_pct"]
+    s.loc[drop_call, call_cols] = np.nan
 
-    df["_score_call"] = np.nan
-    df["_score_put"]  = np.nan
-    c_mask = df["_nd_call"].notna() & (df["call_wall_dte"] > 0)
-    p_mask = df["_nd_put"].notna() & (df["put_wall_dte"] > 0)
+    has_put = s["highest_put_oi_strike"].notna()
+    put_dist = (s["highest_put_oi_strike"] - s["underlying_price"]).abs() / s["underlying_price"] * 100
+    drop_put = has_put & (put_dist > MAX_STRIKE_DIST_PCT)
+    put_cols = ["highest_put_oi_strike", "max_put_oi", "put_wall_dte", "put_wall_expiration", "put_wall_distance_pct"]
+    s.loc[drop_put, put_cols] = np.nan
 
-    df.loc[c_mask, "_score_call"] = df.loc[c_mask, "_nd_call"] * np.sqrt(df.loc[c_mask, "call_wall_dte"])
-    df.loc[p_mask, "_score_put"]  = df.loc[p_mask, "_nd_put"] * np.sqrt(df.loc[p_mask, "put_wall_dte"])
+    before = len(s)
+    s = s[s["highest_call_oi_strike"].notna() | s["highest_put_oi_strike"].notna()]
+    _log("wall still pertinent after 30% re-check", before, len(s))
 
-    pick_call = df["_score_call"].notna() & (df["_score_put"].isna() | (df["_score_call"] <= df["_score_put"]))
-    pick_put  = df["_score_put"].notna() & ~pick_call
+    return s
 
-    df["wall_type"]        = "AUCUN"
-    df["wall_option_type"] = ""
-    df["wall_strike"]      = np.nan
-    df["wall_oi"]          = np.nan
-    df["wall_dte"]         = np.nan
-    df["wall_exp"]         = pd.NaT
-    df["norm_dist_wall"]   = np.nan
-    df["wall_score"]       = np.nan
 
-    df.loc[pick_call, ["wall_type", "wall_option_type", "wall_strike", "wall_oi", "wall_dte", "wall_exp", "norm_dist_wall", "wall_score"]] = (
-        df.loc[pick_call, ["call_wall_strike", "call_wall_oi", "call_wall_dte", "call_wall_exp", "_nd_call", "_score_call"]].assign(wall_type="CALL_WALL", wall_option_type="CALL")[["wall_type", "wall_option_type", "call_wall_strike", "call_wall_oi", "call_wall_dte", "call_wall_exp", "_nd_call", "_score_call"]].values
+def _log(label, before, after):
+    print(f"[filter] {label}: {before} -> {after}")
+
+
+# ---------------------------------------------------------------------------
+# 8. walls_to_validate — one row per wall (call and/or put)
+# ---------------------------------------------------------------------------
+
+COMMON_COLS = [
+    "ticker", "ticker_name", "ticker_type", "underlying_price", "implied_volatility_30d",
+    "iv_rank", "options_volume", "volume_put_call_ratio", "open_interest",
+    "open_interest_put_call_ratio", "high_iv_rank_flag", "low_iv_rank_flag",
+    "highest_call_oi_strike", "max_call_oi", "call_wall_dte", "call_wall_expiration", "call_wall_distance_pct",
+    "highest_put_oi_strike", "max_put_oi", "put_wall_dte", "put_wall_expiration", "put_wall_distance_pct",
+]
+
+
+def melt_walls(s):
+    call_rows = s[s["highest_call_oi_strike"].notna()][COMMON_COLS].copy()
+    call_rows["wall_type"] = "CALL_WALL"
+    call_rows["wall_option_type"] = "CALL"
+    call_rows["wall_strike"] = call_rows["highest_call_oi_strike"]
+    call_rows["wall_oi"] = call_rows["max_call_oi"]
+    call_rows["wall_dte"] = call_rows["call_wall_dte"]
+    call_rows["wall_expiration"] = call_rows["call_wall_expiration"]
+
+    put_rows = s[s["highest_put_oi_strike"].notna()][COMMON_COLS].copy()
+    put_rows["wall_type"] = "PUT_WALL"
+    put_rows["wall_option_type"] = "PUT"
+    put_rows["wall_strike"] = put_rows["highest_put_oi_strike"]
+    put_rows["wall_oi"] = put_rows["max_put_oi"]
+    put_rows["wall_dte"] = put_rows["put_wall_dte"]
+    put_rows["wall_expiration"] = put_rows["put_wall_expiration"]
+
+    return pd.concat([call_rows, put_rows], ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# 9. wall_validation_flags — active / unusual / options flow, matched on
+#    ticker + strike (rounded) + option_type + expiration
+# ---------------------------------------------------------------------------
+
+def load_validation_tables(cfg):
+    def prep_contract_table(basename):
+        df = load_table(basename, cfg["downloads_dir"]).rename(columns={
+            "Ticker": "ticker", "Call/Put": "option_type", "Strike": "strike", "Expiration": "expiration",
+        })
+        df["ticker"] = df["ticker"].astype(str).str.strip().str.upper()
+        df["option_type"] = df["option_type"].astype(str).str.strip().str.upper()
+        df["strike"] = parse_numeric(df["strike"]).round(JOIN_STRIKE_DECIMALS)
+        df["expiration"] = normalize_date(df["expiration"])
+        df["volume_oi_ratio"] = parse_numeric(df["Volume/Open Interest"])
+        keys = ["ticker", "option_type", "strike", "expiration"]
+        return df[keys + ["volume_oi_ratio"]].drop_duplicates(keys)
+
+    active = prep_contract_table(cfg["active_contracts_table"])
+    unusual = prep_contract_table(cfg["unusual_contracts_table"])
+
+    flow = load_table(cfg["flow_table"], cfg["downloads_dir"]).rename(columns={
+        "Ticker": "ticker", "Call/Put": "option_type", "Strike": "strike",
+        "Expiration": "expiration", "Total Value": "total_value", "Sentiment": "sentiment",
+    })
+    flow["ticker"] = flow["ticker"].astype(str).str.strip().str.upper()
+    flow["option_type"] = flow["option_type"].astype(str).str.strip().str.upper()
+    flow["strike"] = parse_numeric(flow["strike"]).round(JOIN_STRIKE_DECIMALS)
+    flow["expiration"] = normalize_date(flow["expiration"])
+    flow["total_value"] = parse_numeric(flow["total_value"])
+    flow["sentiment"] = flow["sentiment"].astype(str).str.strip().str.upper()
+
+    return active, unusual, flow
+
+
+def validate_walls(walls, cfg):
+    active, unusual, flow = load_validation_tables(cfg)
+    w = walls.copy()
+    w["ticker"] = w["ticker"].astype(str).str.strip().str.upper()
+    w["option_type"] = w["wall_option_type"].astype(str).str.strip().str.upper()
+    w["strike"] = w["wall_strike"].round(JOIN_STRIKE_DECIMALS)
+    w["expiration"] = normalize_date(w["wall_expiration"])
+    join_keys = ["ticker", "option_type", "strike", "expiration"]
+
+    active_m = active.rename(columns={"volume_oi_ratio": "active_volume_oi_ratio"})
+    w = w.merge(active_m, on=join_keys, how="left")
+    w["active_contract_flag"] = w["active_volume_oi_ratio"].notna().astype(int)
+
+    unusual_m = unusual.rename(columns={"volume_oi_ratio": "unusual_volume_oi_ratio"})
+    w = w.merge(unusual_m, on=join_keys, how="left")
+    w["unusual_contract_flag"] = w["unusual_volume_oi_ratio"].notna().astype(int)
+
+    flow2 = flow.copy()
+    flow2["bullish_value"] = np.where(flow2["sentiment"] == "BULLISH", flow2["total_value"], 0.0)
+    flow2["bearish_value"] = np.where(flow2["sentiment"] == "BEARISH", flow2["total_value"], 0.0)
+    flow2["neutral_value"] = np.where(flow2["sentiment"] == "NEUTRAL", flow2["total_value"], 0.0)
+    flow_grp = flow2.groupby(join_keys, as_index=False).agg(
+        wall_flow_total_value=("total_value", "sum"),
+        wall_bullish_flow_value=("bullish_value", "sum"),
+        wall_bearish_flow_value=("bearish_value", "sum"),
+        wall_neutral_flow_value=("neutral_value", "sum"),
+        wall_flow_count=("total_value", "count"),
+        wall_max_single_flow_value=("total_value", "max"),
     )
-    df.loc[pick_put, ["wall_type", "wall_option_type", "wall_strike", "wall_oi", "wall_dte", "wall_exp", "norm_dist_wall", "wall_score"]] = (
-        df.loc[pick_put, ["put_wall_strike", "put_wall_oi", "put_wall_dte", "put_wall_exp", "_nd_put", "_score_put"]].assign(wall_type="PUT_WALL", wall_option_type="PUT")[["wall_type", "wall_option_type", "put_wall_strike", "put_wall_oi", "put_wall_dte", "put_wall_exp", "_nd_put", "_score_put"]].values
-    )
+    w = w.merge(flow_grp, on=join_keys, how="left")
+    # SAS: sum(case when sentiment=X then value else 0 end) is 0 (not missing) for an
+    # unmatched wall, because the LEFT JOIN still emits one row with 0-valued cases.
+    # sum(total_value) / max(total_value) over that same empty match stay missing.
+    for col in ("wall_bullish_flow_value", "wall_bearish_flow_value", "wall_neutral_flow_value"):
+        w[col] = w[col].fillna(0.0)
+    w["wall_flow_count"] = w["wall_flow_count"].fillna(0).astype(int)
+    w["wall_flow_flag"] = (w["wall_flow_count"] > 0).astype(int)
 
-    df["dist_wall_pct"] = np.where((df["underlying_price"] > 0) & df["wall_strike"].notna(), (df["wall_strike"] - df["underlying_price"]) / df["underlying_price"] * 100, np.nan)
-
-    cond_pos = [df["wall_strike"].isna(), df["underlying_price"] < df["wall_strike"], df["underlying_price"] > df["wall_strike"]]
-    df["wall_position"] = np.select(cond_pos, ["", "SPOT_SOUS", "SPOT_AU_DESSUS"], default="SPOT_AU_MUR")
-    df["wall_franchi"] = (((df["wall_option_type"] == "CALL") & (df["underlying_price"] > df["wall_strike"])) | ((df["wall_option_type"] == "PUT") & (df["underlying_price"] < df["wall_strike"])))
-    df["near_wall"] = df["norm_dist_wall"].notna() & (df["norm_dist_wall"] <= NEAR_EM_MULT)
-
-    # v4 Reach Probability Model
-    df["portee_dispo"] = np.where(df["wall_dte"] > 0, np.sqrt(TD_RATIO * df["wall_dte"]), np.nan)
-    df["z_wall"]       = np.where(df["portee_dispo"] > 0, df["norm_dist_wall"] / df["portee_dispo"], np.nan)
-    df["p_touch"]      = np.where(df["z_wall"].notna(), np.minimum(1.0, 2.0 * norm_cdf(-df["z_wall"])), np.nan)
-    df["atteignable"]  = df["p_touch"].notna() & (df["p_touch"] >= P_TOUCH_MIN)
-
-    has_wall = df["wall_strike"].notna()
-    at_wall_mask    = has_wall & (df["strike"].round(2) == df["wall_strike"].round(2))
-    above_wall_mask = has_wall & ~at_wall_mask & (df["strike"] > df["wall_strike"])
-    below_wall_mask = has_wall & ~at_wall_mask & (df["strike"] < df["wall_strike"])
-
-    df["wall_context"] = np.select([~has_wall, at_wall_mask, above_wall_mask, below_wall_mask], ["SANS_MUR", "AU_MUR", "AU_DESSUS_MUR", "SOUS_MUR"], default="SANS_MUR")
-    df["at_wall"]   = df["wall_context"] == "AU_MUR"
-    df["same_type"] = df["option_type"] == df["wall_option_type"]
-
-    df["iv_rank_flag"]  = df["iv_rank"] >= 50
-    df["wall_strength"] = np.where((df["ticker_oi"] > 0) & df["wall_oi"].notna(), df["wall_oi"] / df["ticker_oi"], np.nan)
-
-    if DROP_STOCK_PROXY:
-        before = len(df)
-        df = df[~df["is_stock_proxy"]]
-        log_filter("drop_stock_proxy (time_value_pct < min)", before, len(df))
-
-    drop_cols = ["_nd_call", "_nd_put", "_score_call", "_score_put", "call_wall_strike", "call_wall_oi", "call_wall_dte", "call_wall_exp", "put_wall_strike", "put_wall_oi", "put_wall_dte", "put_wall_exp", "strike_r", "exp_date_norm"]
-    return df.drop(columns=[c for c in drop_cols if c in df.columns])
-
-
-# Module 5bis.1: Evaluates execution side and classifies flow into ATTAQUE/DEFENSE and GAMMA/DIRECTIONNEL channels.
-def derive_trade_side_and_camp(df):
-    df = df.copy()
-
-    spread = df["ask_at_execution"] - df["bid_at_execution"]
-    df["position_ratio"] = np.where(spread > 0, (df["average_price"] - df["bid_at_execution"]) / spread, 0.5).clip(0, 1)
-    df["trade_side"] = np.select([df["position_ratio"] >= SIDE_THRESHOLD, df["position_ratio"] <= (1 - SIDE_THRESHOLD)], ["ACHAT", "VENTE"], default="MILIEU")
-
-    df["dist_flux_mur_em"] = np.where(df["wall_strike"].notna() & (df["expected_move_1d"] > 0), (df["strike"] - df["wall_strike"]).abs() / df["expected_move_1d"], np.nan)
-    df["dans_rayon"] = df["dist_flux_mur_em"].notna()
-    df["poids_flux"] = np.where(df["dans_rayon"], np.exp(-df["dist_flux_mur_em"] / DECAY_EM), 0)
-
-    df["camp"] = "HORS_JEU"
-    in_range = df["dans_rayon"] & (df["trade_side"] != "MILIEU")
-
-    is_cw = df["wall_type"] == "CALL_WALL"
-    is_pw = df["wall_type"] == "PUT_WALL"
-
-    df.loc[in_range & is_cw & (df["option_type"] == "CALL") & (df["trade_side"] == "ACHAT"), "camp"] = "ATTAQUE"
-    df.loc[in_range & is_cw & (df["option_type"] == "CALL") & (df["trade_side"] == "VENTE"), "camp"] = "DEFENSE"
-    df.loc[in_range & is_cw & (df["option_type"] == "PUT")  & (df["trade_side"] == "VENTE"), "camp"] = "ATTAQUE"
-    df.loc[in_range & is_cw & (df["option_type"] == "PUT")  & (df["trade_side"] == "ACHAT"), "camp"] = "DEFENSE"
-
-    df.loc[in_range & is_pw & (df["option_type"] == "PUT")  & (df["trade_side"] == "ACHAT"), "camp"] = "ATTAQUE"
-    df.loc[in_range & is_pw & (df["option_type"] == "PUT")  & (df["trade_side"] == "VENTE"), "camp"] = "DEFENSE"
-    df.loc[in_range & is_pw & (df["option_type"] == "CALL") & (df["trade_side"] == "VENTE"), "camp"] = "ATTAQUE"
-    df.loc[in_range & is_pw & (df["option_type"] == "CALL") & (df["trade_side"] == "ACHAT"), "camp"] = "DEFENSE"
-
-    df.loc[df["dans_rayon"] & (df["trade_side"] == "MILIEU"), "camp"] = "INDETERMINE"
-
-    is_att = df["camp"] == "ATTAQUE"
-    is_def = df["camp"] == "DEFENSE"
-
-    df["val_attaque"] = np.where(is_att, df["total_value_num"] * df["poids_flux"], 0)
-    df["val_defense"] = np.where(is_def, df["total_value_num"] * df["poids_flux"], 0)
-    df["ctr_attaque"] = np.where(is_att, df["total_size"] * df["poids_flux"], 0)
-    df["ctr_defense"] = np.where(is_def, df["total_size"] * df["poids_flux"], 0)
-
-    # v4 Gamma & Directional channel split
-    df["gamma_shares"] = np.where(df["dte"] > 0, df["total_size"] / np.sqrt(df["dte"]), np.nan)
-    df["canal"] = np.where(df["camp"].isin(["ATTAQUE", "DEFENSE"]),
-                            np.where(df["same_type"], "GAMMA", "DIRECTIONNEL"), "")
-
-    # SAS: if gamma_shares is MISSING -> poids_meca stays MISSING (no fallback).
-    # When USE_GAMMA_WEIGHT=False the dollar weight is always used (SAS %else branch).
-    df["poids_meca"] = np.where(
-        df["gamma_shares"].notna(),
-        df["gamma_shares"] * df["poids_flux"],
-        np.where(USE_GAMMA_WEIGHT, np.nan, df["total_value_num"] * df["poids_flux"])
+    # ratio_ad (attaque/defense) : sur un CALL_WALL (resistance), le flux
+    # bullish pousse a le franchir (attaque) et le flux bearish le defend ;
+    # sur un PUT_WALL (support), c'est l'inverse. Sentinel 99.0 quand la
+    # defense est nulle mais l'attaque positive (meme convention que
+    # l'ancien aggregate_verdict, commit 34bb4ae) plutot qu'un inf/NaN muet.
+    is_call_wall = w["wall_type"] == "CALL_WALL"
+    attaque_value = np.where(is_call_wall, w["wall_bullish_flow_value"], w["wall_bearish_flow_value"])
+    defense_value = np.where(is_call_wall, w["wall_bearish_flow_value"], w["wall_bullish_flow_value"])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        safe_ratio = attaque_value / defense_value
+    w["ratio_ad"] = np.where(
+        defense_value > 0, safe_ratio,
+        np.where(attaque_value > 0, 99.0, np.nan),
     )
 
-    is_gam = df["canal"] == "GAMMA"
-    is_dir = df["canal"] == "DIRECTIONNEL"
-
-    # Trades with missing poids_meca are excluded from the gamma channel entirely
-    # (zero contribution, zero count) — matching SAS's explicit missing-check.
-    gam_valid = is_gam & df["poids_meca"].notna()
-    df["gam_attaque"] = np.where(gam_valid & is_att, df["poids_meca"], 0)
-    df["gam_defense"] = np.where(gam_valid & is_def, df["poids_meca"], 0)
-    df["dir_attaque"] = np.where(is_dir & is_att, df["val_attaque"], 0)
-    df["dir_defense"] = np.where(is_dir & is_def, df["val_defense"], 0)
-
-    df["is_gam_att"] = gam_valid & is_att
-    df["is_gam_def"] = gam_valid & is_def
-    df["is_dir_att"] = is_dir & is_att
-    df["is_dir_def"] = is_dir & is_def
-
-    df["at_wall_num"]     = df["at_wall"].astype(int)
-    df["flow_au_mur_val"] = df["at_wall_num"] * df["total_value_num"]
-
-    # v5 — Dealer gamma signed exposure
-    # Rule: aggressor BUY -> dealer SHORT gamma -> gex_flux NEGATIVE (amplifies)
-    #       aggressor SELL -> dealer LONG gamma  -> gex_flux POSITIVE (dampens)
-    df["dealer_gamma"] = np.select(
-        [df["trade_side"] == "ACHAT", df["trade_side"] == "VENTE"],
-        ["SHORT", "LONG"], default=""
-    )
-    gex_sign = np.select(
-        [df["trade_side"] == "ACHAT", df["trade_side"] == "VENTE"],
-        [-1, 1], default=0
-    ).astype(float)
-    df["gex_flux"] = np.where(
-        df["dans_rayon"] & df["gamma_shares"].notna(),
-        gex_sign * df["gamma_shares"] * df["poids_flux"],
-        0.0
-    )
-    # Helper column: gex_flux restricted to same-type (mur) contracts
-    df["gex_flux_mur"] = np.where(df["same_type"], df["gex_flux"], 0.0)
-
-    return df
+    return w.drop(columns=["option_type", "strike", "expiration"])
 
 
-# Module 5bis.2-3: Aggregates channel metrics, computes pilot ratios, verdict, conviction, and actionable shortlist status.
-def aggregate_verdict(flow_sided):
-    f = flow_sided[flow_sided["wall_type"] != "AUCUN"].copy()
+# ---------------------------------------------------------------------------
+# 10. wall_validation_distance
+# ---------------------------------------------------------------------------
 
-    agg = f.groupby("ticker", as_index=False).agg(
-        ticker_name=("ticker_name", "first"), spot=("underlying_price", "first"),
-        wall_type=("wall_type", "first"), wall_option_type=("wall_option_type", "first"),
-        wall_strike=("wall_strike", "first"), wall_oi=("wall_oi", "first"), wall_dte=("wall_dte", "first"), wall_exp=("wall_exp", "first"),
-        wall_franchi=("wall_franchi", "first"),
-        norm_dist_wall=("norm_dist_wall", "first"), wall_score=("wall_score", "first"), near_wall=("near_wall", "first"),
-        portee_dispo=("portee_dispo", "first"), z_wall=("z_wall", "first"), p_touch=("p_touch", "first"), atteignable=("atteignable", "first"),
-        expected_move_1d=("expected_move_1d", "first"), iv_rank=("iv_rank", "first"),
-        n_flux_rayon=("dans_rayon", "sum"),
-        n_attaque=("camp", lambda s: (s == "ATTAQUE").sum()),
-        n_defense=("camp", lambda s: (s == "DEFENSE").sum()),
-        n_indetermine=("camp", lambda s: (s == "INDETERMINE").sum()),
-        flow_attaque=("val_attaque", "sum"), flow_defense=("val_defense", "sum"),
-        size_attaque=("ctr_attaque", "sum"), size_defense=("ctr_defense", "sum"),
-        gam_attaque=("gam_attaque", "sum"), gam_defense=("gam_defense", "sum"),
-        dir_attaque=("dir_attaque", "sum"), dir_defense=("dir_defense", "sum"),
-        n_gam_att=("is_gam_att", "sum"), n_gam_def=("is_gam_def", "sum"),
-        n_dir_att=("is_dir_att", "sum"), n_dir_def=("is_dir_def", "sum"),
-        n_au_mur=("at_wall_num", "sum"), flow_au_mur=("flow_au_mur_val", "sum"),
-        # v5 GEX signed dealer gamma aggregates
-        gex_net=("gex_flux", "sum"),
-        gex_net_mur=("gex_flux_mur", "sum"),
-        gex_brut=("gex_flux", lambda s: s.abs().sum()),
-        n_dlr_long=("dealer_gamma", lambda s: (s == "LONG").sum()),
-        n_dlr_short=("dealer_gamma", lambda s: (s == "SHORT").sum()),
+def compute_distance(w):
+    w = w.copy()
+    w["iv_30d_decimal"] = w["implied_volatility_30d"]
+    w["expected_move_1d"] = np.where(
+        (w["underlying_price"] > 0) & (w["iv_30d_decimal"] > 0),
+        w["underlying_price"] * w["iv_30d_decimal"] / np.sqrt(252),
+        np.nan,
     )
 
-    agg["ratio_ad"] = np.where(agg["flow_defense"] > 0, agg["flow_attaque"] / agg["flow_defense"], np.where(agg["flow_attaque"] > 0, 99, np.nan))
-    agg["ratio_ad_size"] = np.where(agg["size_defense"] > 0, agg["size_attaque"] / agg["size_defense"], np.where(agg["size_attaque"] > 0, 99, np.nan))
-    agg["flow_total_qualifie"] = agg["flow_attaque"] + agg["flow_defense"]
-    agg["part_attaque"] = np.where(agg["flow_total_qualifie"] > 0, agg["flow_attaque"] / agg["flow_total_qualifie"] * 100, np.nan)
-    agg["n_flux_qualifie"] = agg["n_attaque"] + agg["n_defense"]
-
-    # Channel ratios
-    agg["ratio_gam"] = np.where(agg["gam_defense"] > 0, agg["gam_attaque"] / agg["gam_defense"], np.where(agg["gam_attaque"] > 0, 99, np.nan))
-    agg["ratio_dir"] = np.where(agg["dir_defense"] > 0, agg["dir_attaque"] / agg["dir_defense"], np.where(agg["dir_attaque"] > 0, 99, np.nan))
-
-    n_gam_qualifie = agg["n_gam_att"] + agg["n_gam_def"]
-    n_dir_qualifie = agg["n_dir_att"] + agg["n_dir_def"]
-    agg["n_gam_qualifie"] = n_gam_qualifie
-    agg["n_dir_qualifie"] = n_dir_qualifie
-
-    # v5 — GEX ratio and regime_gamma (bounded in [-1, 1] or NaN)
-    agg["gex_ratio"] = np.where(agg["gex_brut"] > 0, agg["gex_net"] / agg["gex_brut"], np.nan)
-
-    cond_regime = [
-        agg["gex_ratio"].isna() | (agg["n_flux_qualifie"] < MIN_FLUX_VERDICT),
-        agg["gex_ratio"] >= 0.30,
-        agg["gex_ratio"] >= 0.10,
-        agg["gex_ratio"] > -0.10,
-        agg["gex_ratio"] > -0.30,
-    ]
-    agg["regime_gamma"] = np.select(cond_regime, ["ND", "LONG_FORT", "LONG", "NEUTRE", "SHORT"], default="SHORT_FORT")
-
-    # v5 — Raise gamma-channel trust threshold to MIN_FLUX_GAMMA (stricter than MIN_FLUX_VERDICT)
-    use_gamma = (BASE_VERDICT == "GAMMA") & (n_gam_qualifie >= MIN_FLUX_GAMMA) & agg["ratio_gam"].notna()
-    agg["ratio_pilote"] = np.where(use_gamma, agg["ratio_gam"], agg["ratio_ad"])
-    agg["canal_pilote"] = np.where(use_gamma, "GAMMA", "DOLLAR")
-
-    cond_v = [agg["n_flux_qualifie"] < MIN_FLUX_VERDICT, agg["ratio_pilote"] >= 2.0, agg["ratio_pilote"] >= 1.2, agg["ratio_pilote"] >= 0.8, agg["ratio_pilote"] >= 0.5, agg["ratio_pilote"].notna()]
-    choices_cw = ["Donnees insuffisantes", "Resistance menacee", "Resistance fragile", "Equilibre", "Resistance tenue", "Resistance solide"]
-    choices_pw = ["Donnees insuffisantes", "Support menace", "Support fragile", "Equilibre", "Support tenu", "Support solide"]
-
-    agg["verdict"] = np.where(agg["wall_type"] == "CALL_WALL", np.select(cond_v, choices_cw, default="Aucun flux qualifie"), np.select(cond_v, choices_pw, default="Aucun flux qualifie"))
-
-    # v5 — Wall regime and scenario (wall_franchi-aware)
-    agg["wall_regime"] = np.where(agg["wall_franchi"], "FRANCHI", "NORMAL")
-
-    cond_scenario = [
-        (~agg["wall_franchi"]) & (agg["ratio_pilote"] >= 2.0),
-        (~agg["wall_franchi"]) & (agg["ratio_pilote"] <= 0.5),
-        (agg["wall_franchi"])  & (agg["ratio_pilote"] <= 0.5),
-        (agg["wall_franchi"])  & (agg["ratio_pilote"] >= 2.0),
-    ]
-    # RETOUR_REJET = crossed wall but pressure favors returning/rejecting
-    # ELOIGNEMENT  = crossed wall and pressure favors moving further away
-    agg["scenario"] = np.select(cond_scenario, ["RUPTURE", "MAINTIEN", "RETOUR_REJET", "ELOIGNEMENT"], default="")
-
-    agg["score_conviction"] = 0
-    agg.loc[agg["n_flux_qualifie"] >= 20, "score_conviction"] += 40
-    agg.loc[(agg["n_flux_qualifie"] >= 10) & (agg["n_flux_qualifie"] < 20), "score_conviction"] += 30
-    agg.loc[(agg["n_flux_qualifie"] >= 5) & (agg["n_flux_qualifie"] < 10), "score_conviction"] += 20
-    agg.loc[agg["n_flux_qualifie"] < 5, "score_conviction"] += 10
-
-    agg.loc[agg["flow_total_qualifie"] >= 20_000_000, "score_conviction"] += 30
-    agg.loc[(agg["flow_total_qualifie"] >= 5_000_000) & (agg["flow_total_qualifie"] < 20_000_000), "score_conviction"] += 20
-    agg.loc[(agg["flow_total_qualifie"] >= 1_000_000) & (agg["flow_total_qualifie"] < 5_000_000), "score_conviction"] += 10
-
-    # Tiered p_touch conviction bonus
-    p_touch_bonus = np.select(
-        [agg["p_touch"] >= 0.75, agg["p_touch"] >= 0.60, agg["p_touch"] >= 0.40],
-        [25, 15, 5], default=0
+    valid = (w["underlying_price"] > 0) & (w["wall_strike"] > 0)
+    w["distance_to_wall"] = np.where(valid, (w["underlying_price"] - w["wall_strike"]) / w["underlying_price"], np.nan)
+    w["distance_to_wall_pct"] = w["distance_to_wall"] * 100
+    w["abs_distance_to_wall"] = np.where(valid, (w["underlying_price"] - w["wall_strike"]).abs(), np.nan)
+    w["norm_distance_to_wall"] = np.where(
+        (w["expected_move_1d"] > 0) & pd.notna(w["abs_distance_to_wall"]),
+        w["abs_distance_to_wall"] / w["expected_move_1d"],
+        np.nan,
     )
-    agg["score_conviction"] += p_touch_bonus
-    agg.loc[agg["n_au_mur"] > 0, "score_conviction"] += 10
-
-    agg["conviction"] = np.select([agg["score_conviction"] >= 70, agg["score_conviction"] >= 45], ["FORTE", "MOYENNE"], default="FAIBLE")
-    cond_coh = [agg["ratio_ad"].isna() | agg["ratio_ad_size"].isna(), ((agg["ratio_ad"] >= 1) & (agg["ratio_ad_size"] >= 1)) | ((agg["ratio_ad"] < 1) & (agg["ratio_ad_size"] < 1))]
-    agg["coherence"] = np.select(cond_coh, ["ND", "CONFIRME"], default="DIVERGENT")
-
-    cond_align = [agg["ratio_gam"].isna() | agg["ratio_dir"].isna() | (n_gam_qualifie < MIN_FLUX_VERDICT) | (n_dir_qualifie < MIN_FLUX_VERDICT),
-                  ((agg["ratio_gam"] >= 1) & (agg["ratio_dir"] >= 1)) | ((agg["ratio_gam"] < 1) & (agg["ratio_dir"] < 1))]
-    agg["alignement"] = np.select(cond_align, ["ND", "ALIGNE"], default="OPPOSE")
-
-    # v5 — actionnable keys off scenario != "" instead of raw ratio threshold
-    agg["actionnable"] = (
-        (agg["p_touch"] >= P_TOUCH_MIN)
-        & (agg["flow_total_qualifie"] >= ACTIONABLE_MIN_FLOW)
-        & (agg["n_flux_qualifie"] >= MIN_FLUX_VERDICT)
-        & (agg["scenario"] != "")
-    )
-
-    return agg.sort_values(["actionnable", "score_conviction", "z_wall"], ascending=[False, False, True]).reset_index(drop=True)
+    w["near_wall"] = (
+        pd.notna(w["norm_distance_to_wall"]) & (w["norm_distance_to_wall"] <= 1)
+        & pd.notna(w["wall_dte"]) & (w["wall_dte"] < NEAR_WALL_DTE_MAX)
+    ).astype(int)
+    return w
 
 
-# Module 5bis.4: Joins aggregate ticker verdict metrics back onto individual flow signals.
-def build_flow_scored(flow_sided, wall_verdict):
-    v = wall_verdict[[
-        "ticker", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque",
-        "n_flux_qualifie", "flow_attaque", "flow_defense", "ratio_pilote", "canal_pilote",
-        "p_touch", "alignement", "actionnable",
-        # v5 new fields
-        "scenario", "wall_regime", "regime_gamma", "gex_ratio", "n_gam_qualifie",
-    ]].rename(columns={"flow_attaque": "tk_flow_attaque", "flow_defense": "tk_flow_defense"})
-    return flow_sided.merge(v, on="ticker", how="left")
+def classify_and_filter(w):
+    """
+    Ne garder que les murs a <= MAX_LISTED_DIST expected moves du spot, et les
+    repartir en deux listes de suivi : liste 1 (< 1 EM, le plus urgent), liste
+    2 (entre 1 et MAX_LISTED_DIST EM inclus).
+    """
+    before = len(w)
+    w = w[pd.notna(w["norm_distance_to_wall"]) & (w["norm_distance_to_wall"] <= MAX_LISTED_DIST)].copy()
+    _log(f"norm_distance_to_wall <= {MAX_LISTED_DIST}", before, len(w))
+
+    w["liste"] = np.where(w["norm_distance_to_wall"] < LISTE_1_MAX_DIST, "liste 1", "liste 2")
+    return w
 
 
-def apply_formatting(path, wall_verdict_cols, flow_scored_cols):
+# ---------------------------------------------------------------------------
+# Excel formatting (single sheet)
+# ---------------------------------------------------------------------------
+
+def apply_formatting(path, sheet_name, numeric_cols, date_cols, title, subtitle):
     wb = load_workbook(path)
-    numeric_fields = set([
-        "capitalisation", "norm_dist_wall", "wall_score", "expected_move_1d", "dist_wall_pct", "time_value_pct", "position_ratio", "dist_flux_mur_em",
-        "poids_flux", "val_attaque", "val_defense", "ctr_attaque", "ctr_defense", "spot", "wall_strike", "wall_dte", "wall_oi", "ratio_ad", "ratio_ad_size",
-        "part_attaque", "flow_attaque", "flow_defense", "flow_total_qualifie", "flow_au_mur", "size_attaque", "size_defense", "score_conviction",
-        "n_flux_rayon", "n_attaque", "n_defense", "n_indetermine", "n_au_mur", "total_value_num", "total_size", "average_price", "intrinsic_value",
-        "time_value", "implied_volatility_30d", "iv_rank", "underlying_price", "strike", "bid_at_execution", "ask_at_execution", "ticker_oi",
-        "Strike", "DTE", "Dist EM", "N att", "N def", "Flux attaque", "Flux defense", "Ratio", "% att",
-        "Underlying Price", "Max Pain", "Gamma Flip", "P(Touch)", "Ratio Pilote", "N Flux", "Flux Total", "z_wall", "portee_dispo", "p_touch",
-        "signal_id", "dte", "total_size", "wall_dte", "wall_score", "dist_flux_mur_em", "poids_flux", "val_attaque", "val_defense",
-        "ctr_attaque", "ctr_defense", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense", "ratio_pilote", "p_touch",
-        "N gamma",
-    ])
-    date_fields = {"wall_exp", "expiration_date"}
+    ws = wb[sheet_name]
+    last_col = ws.max_column
 
-    sheet_meta = {
-        "Shortlist_Actionable": {
-            "title": "Shortlist Actionable",
-            "desc": "Signaux actionables : setups avec P(Touch) >= 60%, flux qualifie >= $2M, et scenario identifie."
-        },
-        "Wall_Verdict": {
-            "title": "Wall Verdict",
-            "desc": "Vue diagnostique complete par ticker : mur selectionne, ratios, verdict et metriques GEX v5."
-        },
-        "Flow_Scored": {
-            "title": "Flow Scored",
-            "desc": "Detail flux par flux enrichi des metriques mur, camp, canal et verdict agrege."
-        }
-    }
+    ws.insert_rows(1, 3)
+    ws.cell(row=1, column=1, value=title)
+    ws.cell(row=1, column=1).font = Font(name="Arial", bold=True, size=14)
+    ws.cell(row=3, column=1, value=subtitle)
+    ws.cell(row=3, column=1).font = Font(name="Arial", italic=True, size=10)
+    if last_col > 1:
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
+        ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=last_col)
+    ws.row_dimensions[1].height = 25
+    ws.row_dimensions[2].height = 12
+    ws.row_dimensions[3].height = 20
 
-    # Styles reutilisables
+    header_row = 4
     header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
     header_font = Font(name="Arial", bold=True, color="FFFFFF", size=11)
     header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    title_font = Font(name="Arial", bold=True, size=14)
-    desc_font = Font(name="Arial", italic=True, size=10)
     data_font = Font(name="Arial", size=10)
     data_alignment = Alignment(vertical="center", wrap_text=True)
-    thin_border = Border(
-        left=Side(style='thin'), right=Side(style='thin'),
-        top=Side(style='thin'), bottom=Side(style='thin')
-    )
+    thin_border = Border(left=Side(style='thin'), right=Side(style='thin'), top=Side(style='thin'), bottom=Side(style='thin'))
 
-    for ws in wb.worksheets:
-        meta = sheet_meta.get(ws.title, {"title": ws.title, "desc": ""})
-        last_col = ws.max_column
+    for col_idx in range(1, last_col + 1):
+        cell = ws.cell(row=header_row, column=col_idx)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_alignment
+        cell.border = thin_border
 
-        # 1) Inserer 3 lignes vides en haut pour titre + description
-        ws.insert_rows(1, 3)
-
-        # Ligne 1 : Titre
-        ws.cell(row=1, column=1, value=meta["title"])
-        ws.cell(row=1, column=1).font = title_font
-        ws.cell(row=1, column=1).alignment = Alignment(vertical="center")
-
-        # Ligne 3 : Description
-        ws.cell(row=3, column=1, value=meta["desc"])
-        ws.cell(row=3, column=1).font = desc_font
-        ws.cell(row=3, column=1).alignment = Alignment(vertical="center", wrap_text=True)
-
-        # Fusion sur toute la largeur du tableau
-        if last_col > 1:
-            ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
-            ws.merge_cells(start_row=3, start_column=1, end_row=3, end_column=last_col)
-
-        # Hauteurs des lignes d'introduction
-        ws.row_dimensions[1].height = 25
-        ws.row_dimensions[2].height = 12
-        ws.row_dimensions[3].height = 20
-
-        header_row = 4
-
-        # 2) En-tetes (ligne 4 apres insertion)
+    for row_idx in range(header_row + 1, ws.max_row + 1):
         for col_idx in range(1, last_col + 1):
-            cell = ws.cell(row=header_row, column=col_idx)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_alignment
+            cell = ws.cell(row=row_idx, column=col_idx)
+            cell.font = data_font
+            cell.alignment = data_alignment
             cell.border = thin_border
+            header = ws.cell(row=header_row, column=col_idx).value
+            if header in date_cols:
+                cell.number_format = "yyyy-mm-dd"
+            elif header in numeric_cols:
+                cell.number_format = "#,##0.00"
 
-        # 3) Donnees (ligne 5 et suivantes)
-        for row_idx in range(header_row + 1, ws.max_row + 1):
-            for col_idx in range(1, last_col + 1):
-                cell = ws.cell(row=row_idx, column=col_idx)
-                cell.font = data_font
-                cell.alignment = data_alignment
-                cell.border = thin_border
+    for col_idx in range(1, last_col + 1):
+        col_letter = get_column_letter(col_idx)
+        max_length = 0
+        for row_idx in range(1, ws.max_row + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            if cell.value:
+                max_length = max(max_length, len(str(cell.value)))
+        ws.column_dimensions[col_letter].width = max(8, min(max_length + 2, 60))
 
-                header = ws.cell(row=header_row, column=col_idx).value
-                if header in date_fields:
-                    cell.number_format = "yyyy-mm-dd"
-                elif header in numeric_fields:
-                    cell.number_format = "#,##0.########"
-
-        # 4) Ajustement auto des largeurs de colonnes
-        for col_idx in range(1, last_col + 1):
-            col_letter = get_column_letter(col_idx)
-            max_length = 0
-            for row_idx in range(1, ws.max_row + 1):
-                cell = ws.cell(row=row_idx, column=col_idx)
-                if cell.value:
-                    cell_len = len(str(cell.value))
-                    if cell_len > max_length:
-                        max_length = cell_len
-            adjusted_width = min(max_length + 2, 60)
-            if adjusted_width < 8:
-                adjusted_width = 8
-            ws.column_dimensions[col_letter].width = adjusted_width
-
-        # 5) Ajustement auto des hauteurs de lignes
-        ws.row_dimensions[header_row].height = 30
-        for row_idx in range(header_row + 1, ws.max_row + 1):
-            max_lines = 1
-            for col_idx in range(1, last_col + 1):
-                cell = ws.cell(row=row_idx, column=col_idx)
-                if cell.value:
-                    text_len = len(str(cell.value))
-                    col_width = ws.column_dimensions[get_column_letter(col_idx)].width
-                    if col_width and col_width > 0:
-                        lines_needed = max(1, int(text_len / (col_width * 1.8)) + 1)
-                        if lines_needed > max_lines:
-                            max_lines = lines_needed
-            ws.row_dimensions[row_idx].height = max(15, min(max_lines * 14, 100))
-
-        # 6) Freeze panes & auto-filter
-        ws.freeze_panes = f"B{header_row + 1}"
-        ws.auto_filter.ref = ws.dimensions
-
+    ws.row_dimensions[header_row].height = 30
+    ws.freeze_panes = f"B{header_row + 1}"
+    # Le filtre doit demarrer sur la ligne des en-tetes (header_row), pas sur
+    # la ligne 1 (titre) : ws.dimensions couvre tout le range et placerait les
+    # boutons de filtre sur la ligne de titre.
+    last_col_letter = get_column_letter(last_col)
+    ws.auto_filter.ref = f"A{header_row}:{last_col_letter}{ws.max_row}"
     wb.save(path)
 
 
-# Module 5bis.5: Exports formatted verdict and scored flow tables to Excel and updates historical records.
-def main():
-    paths.ensure_outputs()
-    ticker_df, contract_df, oi_df, high_iv_df, low_iv_df, unusual_df, flow_df, cap_df = load_inputs()
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
-    walls_df        = build_walls(oi_df, ticker_df)
-    flow_base       = build_flow_base(flow_df)
-    flow_enriched   = enrich_flow(flow_base, ticker_df, walls_df, cap_df, high_iv_df, low_iv_df, contract_df, unusual_df)
-    flow_indicators = compute_indicators_and_select_wall(flow_enriched)
-    flow_sided      = derive_trade_side_and_camp(flow_indicators)
-    wall_verdict    = aggregate_verdict(flow_sided)
-    flow_scored     = build_flow_scored(flow_sided, wall_verdict)
+NUMERIC_EXCLUDE_COLS = (
+    "ticker", "ticker_name", "ticker_type", "wall_option_type", "wall_type",
+    "wall_expiration", "call_wall_expiration", "put_wall_expiration",
+)
+DATE_COLS = ["wall_expiration", "call_wall_expiration", "put_wall_expiration"]
 
-    # Phase 7 — Scoped Max Pain + Gamma Flip Scraping for Actionable Shortlist (concurrent per ticker)
-    targets = wall_verdict[wall_verdict["actionnable"]].copy()
-    max_pain_map = {}
+
+def run_market(cfg, session):
+    """Executer le moteur de murs pour un marche (stock ou etf) et renvoyer le DataFrame final."""
+    ticker_inputs = load_base_ticker_inputs(cfg)
+    high_iv = load_iv_rank_flag(cfg["high_iv_table"], "high_iv_rank_flag", cfg["downloads_dir"])
+    low_iv = load_iv_rank_flag(cfg["low_iv_table"], "low_iv_rank_flag", cfg["downloads_dir"])
+
+    walls = build_walls(ticker_inputs, cfg)
+    structure = build_structure_inputs(ticker_inputs, high_iv, low_iv, walls)
+    pertinent = filter_pertinent(structure)
+
+    melted = melt_walls(pertinent)
+    validated = validate_walls(melted, cfg)
+    result = compute_distance(validated)
+    result = classify_and_filter(result)
+
+    result["wall_expiration"] = pd.to_datetime(result["wall_expiration"], errors="coerce")
+    result["call_wall_expiration"] = pd.to_datetime(result["call_wall_expiration"], errors="coerce")
+    result["put_wall_expiration"] = pd.to_datetime(result["put_wall_expiration"], errors="coerce")
+
+    result = result.sort_values("norm_distance_to_wall", na_position="last").reset_index(drop=True)
+
+    # Gamma flip — informative extra column, fetched per unique ticker/expiration.
+    targets = result[["ticker", "wall_expiration"]].drop_duplicates()
     gamma_flip_map = {}
     if not targets.empty:
-        print(f"[info] Fetching max pain + gamma flip for {len(targets)} shortlisted tickers (of {len(wall_verdict)} total)...")
-        scrape_session = get_max_pain_session()
+        print(f"[info] Fetching gamma flip for {len(targets)} ticker/expiration pair(s) "
+              f"({result['ticker'].nunique()} tickers)...")
 
-        def scrape_ticker(ticker, wall_exp):
-            return ticker, fetch_max_pain(ticker, wall_exp, scrape_session), fetch_gamma_flip(ticker, wall_exp, scrape_session)
+        def scrape(ticker, exp):
+            return ticker, exp, fetch_gamma_flip(ticker, exp, session)
 
         with ThreadPoolExecutor(max_workers=SCRAPE_MAX_WORKERS) as executor:
-            futures = [executor.submit(scrape_ticker, row["ticker"], row["wall_exp"]) for _, row in targets.iterrows()]
+            futures = [executor.submit(scrape, row.ticker, row.wall_expiration) for row in targets.itertuples()]
             for future in as_completed(futures):
-                ticker, max_pain_val, gamma_flip_val = future.result()
-                max_pain_map[ticker] = max_pain_val
-                gamma_flip_map[ticker] = gamma_flip_val
-    else:
-        print("[info] No actionable tickers shortlisted; skipping max pain / gamma flip scraping.")
+                ticker, exp, gamma_flip_val = future.result()
+                gamma_flip_map[(ticker, exp)] = gamma_flip_val
 
-    wall_verdict["max_pain"] = wall_verdict["ticker"].map(max_pain_map)
-    wall_verdict["gamma_flip"] = wall_verdict["ticker"].map(gamma_flip_map)
+    result["gamma_flip"] = [gamma_flip_map.get((t, e), np.nan) for t, e in zip(result["ticker"], result["wall_expiration"])]
 
-    # Expanded Wall_Verdict Columns for full diagnostic view (v5: +Regime, +N gamma, +GEX net, +Gamma dealer, +Scenario)
-    restitution_cols = [
-        "ticker", "wall_type", "wall_strike", "wall_dte", "norm_dist_wall", "portee_dispo", "z_wall", "p_touch",
-        "spot", "max_pain", "gamma_flip", "ratio_pilote", "canal_pilote", "ratio_gam", "ratio_dir",
-        "n_attaque", "n_defense", "n_flux_qualifie", "flow_attaque", "flow_defense", "flow_total_qualifie",
-        "ratio_ad", "ratio_ad_size", "verdict", "conviction", "alignement", "coherence",
-        "wall_regime", "n_gam_qualifie", "gex_ratio", "regime_gamma", "scenario", "actionnable"
-    ]
-    rename_map = {
-        "wall_type": "Mur",
-        "wall_strike": "Strike",
-        "wall_dte": "DTE",
-        "norm_dist_wall": "Dist EM",
-        "portee_dispo": "Portée Dispo",
-        "z_wall": "Z-Wall",
-        "p_touch": "P(Touch)",
-        "spot": "Underlying Price",
-        "max_pain": "Max Pain",
-        "gamma_flip": "Gamma Flip",
-        "ratio_pilote": "Ratio Pilote",
-        "canal_pilote": "Canal Pilote",
-        "ratio_gam": "Ratio Gamma",
-        "ratio_dir": "Ratio Directionnel",
-        "n_attaque": "N att",
-        "n_defense": "N def",
-        "n_flux_qualifie": "N Flux",
-        "flow_attaque": "Flux attaque",
-        "flow_defense": "Flux defense",
-        "flow_total_qualifie": "Flux Total",
-        "ratio_ad": "Ratio Dollar",
-        "ratio_ad_size": "Ratio Size",
-        "verdict": "Verdict",
-        "conviction": "Conviction",
-        "alignement": "Alignement",
-        "coherence": "Coherence",
-        "wall_regime": "Regime",
-        "n_gam_qualifie": "N gamma",
-        "gex_ratio": "GEX net",
-        "regime_gamma": "Gamma dealer",
-        "scenario": "Scenario",
-        "actionnable": "Actionnable",
-    }
+    out = result[FINAL_COLUMNS + ["gamma_flip"]].copy()
+    out = out.round(2)  # 2 decimales sur toutes les colonnes numeriques (flags/comptes inclus, sans effet)
+    return out
 
-    wall_verdict_filtered = wall_verdict[wall_verdict["verdict"] != "Donnees insuffisantes"].copy()
-    wall_verdict_out = wall_verdict_filtered[restitution_cols].rename(columns=rename_map)
 
-    # Format output presentation floats and prices
-    wall_verdict_out["Strike"]            = wall_verdict_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Dist EM"]           = wall_verdict_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Portée Dispo"]      = wall_verdict_out["Portée Dispo"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Z-Wall"]            = wall_verdict_out["Z-Wall"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Underlying Price"]  = wall_verdict_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Max Pain"]          = wall_verdict_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Gamma Flip"]        = wall_verdict_out["Gamma Flip"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["P(Touch)"]          = wall_verdict_out["P(Touch)"].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio Pilote"]      = wall_verdict_out["Ratio Pilote"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio Gamma"]       = wall_verdict_out["Ratio Gamma"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio Directionnel"]= wall_verdict_out["Ratio Directionnel"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio Dollar"]      = wall_verdict_out["Ratio Dollar"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Ratio Size"]        = wall_verdict_out["Ratio Size"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Flux attaque"]      = wall_verdict_out["Flux attaque"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Flux defense"]      = wall_verdict_out["Flux defense"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
-    wall_verdict_out["Flux Total"]        = wall_verdict_out["Flux Total"].apply(lambda x: f"${x:,.2f}" if pd.notna(x) else "")
-    wall_verdict_out["GEX net"]           = wall_verdict_out["GEX net"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+def main():
+    paths.ensure_outputs()
 
-    # Phase 6 — Shortlist_Actionable sheet (First Sheet)
-    # v5: scenario comes from agg (wall_franchi-aware), not recomputed inline
-    shortlist_cols = [
-        "ticker", "spot", "norm_dist_wall", "wall_type", "wall_strike", "wall_dte",
-        "p_touch", "ratio_pilote", "conviction", "alignement", "max_pain", "gamma_flip",
-        "scenario", "wall_regime", "regime_gamma"
-    ]
-    shortlist = wall_verdict[wall_verdict["actionnable"]].copy()
-    shortlist_rename = {
-        "spot": "Underlying Price", "norm_dist_wall": "Dist EM", "wall_type": "Mur",
-        "wall_strike": "Strike", "wall_dte": "DTE", "p_touch": "P(Touch)",
-        "ratio_pilote": "Ratio Pilote", "conviction": "Conviction",
-        "alignement": "Alignement", "max_pain": "Max Pain", "gamma_flip": "Gamma Flip",
-        "scenario": "Scenario", "wall_regime": "Regime", "regime_gamma": "Gamma dealer"
-    }
-    shortlist_out = select_cols(shortlist, shortlist_cols).rename(columns=shortlist_rename)
-    shortlist_out["Strike"]            = shortlist_out["Strike"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    shortlist_out["Dist EM"]           = shortlist_out["Dist EM"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    shortlist_out["Underlying Price"]  = shortlist_out["Underlying Price"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    shortlist_out["Max Pain"]          = shortlist_out["Max Pain"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    shortlist_out["Gamma Flip"]        = shortlist_out["Gamma Flip"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
-    shortlist_out["P(Touch)"]          = shortlist_out["P(Touch)"].apply(lambda x: f"{x:.2%}" if pd.notna(x) else "")
-    shortlist_out["Ratio Pilote"]      = shortlist_out["Ratio Pilote"].apply(lambda x: f"{x:.2f}" if pd.notna(x) else "")
+    # Une seule session/login gamma-flip partagee entre les deux marches,
+    # executes sequentiellement (pas de contention thread-safe entre eux).
+    session = get_gamma_flip_session()
+    outputs_by_market = {key: run_market(cfg, session) for key, cfg in MARKETS.items()}
+    stock_out = outputs_by_market["stock"]
 
-    flow_scored_cols = ["signal_id", "ticker", "ticker_name", "option_type", "strike", "expiration_date", "dte", "total_value_num", "total_size", "average_price", "bid_at_execution", "ask_at_execution", "trade_side", "position_ratio", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall", "wall_score", "dist_flux_mur_em", "poids_flux", "camp", "val_attaque", "val_defense", "ctr_attaque", "ctr_defense", "verdict", "conviction", "coherence", "ratio_ad", "part_attaque", "n_flux_qualifie", "tk_flow_attaque", "tk_flow_defense", "ratio_pilote", "canal_pilote", "p_touch", "alignement", "actionnable"]
-    flow_scored_out  = select_cols(flow_scored, flow_scored_cols)
-
+    # --- Excel : un onglet par marche ---
     output_path = OUTPUT_XLSX
     if os.path.exists(output_path):
         try:
@@ -988,32 +701,23 @@ def main():
             print(f"[warning] {OUTPUT_XLSX} is locked. Writing to {output_path} instead.")
 
     with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-        shortlist_out.to_excel(writer, sheet_name="Shortlist_Actionable", index=False)
-        wall_verdict_out.to_excel(writer, sheet_name="Wall_Verdict", index=False)
-        flow_scored_out.to_excel(writer, sheet_name="Flow_Scored", index=False)
+        for key, cfg in MARKETS.items():
+            outputs_by_market[key].to_excel(writer, sheet_name=cfg["sheet_name"], index=False)
 
-    apply_formatting(output_path, list(wall_verdict_out.columns), flow_scored_cols)
+    for key, cfg in MARKETS.items():
+        out = outputs_by_market[key]
+        numeric_cols = [c for c in out.columns if c not in NUMERIC_EXCLUDE_COLS]
+        apply_formatting(output_path, cfg["sheet_name"], numeric_cols, DATE_COLS,
+                          title=cfg["title"], subtitle=cfg["subtitle"])
     print(f"[ok] Wrote {paths.relative(output_path)}")
 
-    # Export Shortlist_Actionable as standalone CSV for downstream LLM ingestion
-    shortlist_out.to_csv(SHORTLIST_CSV, index=False, sep=";", decimal=",")
+    # --- Shortlist CSV (consumed by generate_report.py) — actions uniquement ---
+    stock_out.to_csv(SHORTLIST_CSV, index=False, sep=";", decimal=",")
     print(f"[ok] Wrote {paths.relative(SHORTLIST_CSV)}")
 
-    # Phase 8 — History file schema (v5 columns appended; past rows will show NaN for these)
-    history_cols = [
-        "ticker", "ticker_name", "wall_type", "wall_option_type", "wall_strike", "wall_dte", "norm_dist_wall",
-        "wall_score", "n_attaque", "n_defense", "flow_attaque", "flow_defense", "ratio_ad", "part_attaque",
-        "verdict", "conviction", "coherence", "spot", "wall_oi", "near_wall", "expected_move_1d", "iv_rank",
-        "n_flux_rayon", "n_indetermine", "size_attaque", "size_defense", "ratio_ad_size", "flow_total_qualifie",
-        "flow_au_mur", "n_au_mur", "n_flux_qualifie", "score_conviction", "max_pain", "gamma_flip",
-        "portee_dispo", "z_wall", "p_touch", "atteignable", "ratio_gam", "ratio_dir", "ratio_pilote", "canal_pilote", "alignement", "actionnable",
-        # v5 new history columns
-        "wall_franchi", "gex_net", "gex_net_mur", "gex_brut", "n_dlr_long", "n_dlr_short",
-        "gex_ratio", "regime_gamma", "wall_regime", "scenario", "n_gam_qualifie",
-        "annualized_vol",
-    ]
-    history_row = select_cols(wall_verdict, history_cols)
-    history_row["signal_date"]   = date.today() - timedelta(days=1)
+    # --- History — actions uniquement ---
+    history_row = stock_out.copy()
+    history_row["signal_date"] = date.today() - timedelta(days=1)
     history_row["date_inserted"] = date.today()
 
     if os.path.exists(HISTORY_FILE):
@@ -1030,7 +734,7 @@ def main():
     history.to_csv(HISTORY_FILE, index=False)
     print(f"[ok] Appended {len(history_row)} row(s) to {paths.relative(HISTORY_FILE)}")
 
-    return wall_verdict_out, flow_scored_out, shortlist_out
+    return outputs_by_market
 
 
 if __name__ == "__main__":

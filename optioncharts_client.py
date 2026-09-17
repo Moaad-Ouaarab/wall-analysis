@@ -28,6 +28,50 @@ PASSWORD = os.environ.get("OPTIONCHARTS_PASSWORD", "")
 BASE_URL = "https://optioncharts.io"
 LOGIN_PAGE_URL = f"{BASE_URL}/users/sign_in"
 
+# ---------------------------------------------------------------------------
+# Selection de colonnes
+# ---------------------------------------------------------------------------
+# Sans le parametre `columns`, chaque export CSV ne renvoie que les 2-3
+# colonnes affichees par defaut sur optioncharts.io (ex: Contract, Option
+# Volume, Open Interest) au lieu du detail complet du contrat (Ticker, Strike,
+# Call/Put, Expiration...) — c'est ce que le bouton "Select All" + "Apply" de
+# l'interface change, mais ce reglage n'est pas persistant : il faut le
+# refaire a chaque visite. Les identifiants ci-dessous ont ete retro-ingenieres
+# en interrogeant l'endpoint CSV directement (voir conversation du 2026-09-03) ;
+# les passer explicitement rend ce clic manuel inutile pour de bon.
+TICKER_LEVEL_COLUMNS = [
+    "name", "options_volume", "options_volume_call", "options_volume_put",
+    "volume_put_call_ratio", "average_daily_volume_percent", "ticker_type",
+    "underlying_price", "open_interest", "open_interest_call", "open_interest_put",
+    "open_interest_put_call_ratio", "implied_volatility_30d", "iv_rank",
+]
+
+CONTRACT_LEVEL_COLUMNS = [
+    "ticker", "name", "contract_symbol", "option_type", "strike",
+    "expiration_date", "dte", "options_volume", "open_interest",
+    "volume_to_open_interest_ratio", "bid", "ask", "mid",
+]
+
+# Endpoint IV-by-contract : memes cles ticker/strike/dte que CONTRACT_LEVEL_COLUMNS,
+# mais avec implied_volatility a la place de bid/ask/mid (que cet endpoint ne
+# fournit pas) — c'est la colonne que macro_sentiment_summary.py lit pour le skew.
+IV_CONTRACT_COLUMNS = [
+    "ticker", "name", "contract_symbol", "option_type", "strike",
+    "expiration_date", "dte", "implied_volatility", "options_volume", "open_interest",
+]
+
+FLOW_COLUMNS = [
+    "ticker", "contract_symbol", "option_type", "strike", "expiration_date",
+    "dte", "type", "sentiment", "total_value", "total_size", "average_price",
+    "underlying_price_at_execution", "traded_at", "bid_at_execution",
+    "ask_at_execution",
+]
+
+
+def with_columns(endpoint, columns):
+    """Ajouter le parametre columns= (equivalent Select All + Apply) a un endpoint async."""
+    return f"{endpoint}&columns={','.join(columns)}"
+
 PAUSE_BETWEEN_DOWNLOADS = 0.5
 USER_AGENT = "Mozilla/5.0 (compatible; OptionChartsDownloader/1.0)"
 

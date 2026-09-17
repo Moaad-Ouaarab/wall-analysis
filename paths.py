@@ -97,6 +97,14 @@ def choose_output_path(path):
     return path.with_name(f"{path.stem}_{os.getpid()}{path.suffix}")
 
 
+def history_dir():
+    """
+    Racine de l'historique (history_archiver.py). Lue a l'appel et non a
+    l'import : HISTORY_DIR peut venir de .env, charge apres l'import de paths.
+    """
+    return Path(os.environ.get("HISTORY_DIR") or ROOT / "history")
+
+
 def relative(path):
     """Chemin affichable, relatif a la racine du depot quand c'est possible."""
     try:

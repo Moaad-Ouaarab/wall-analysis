@@ -13,22 +13,22 @@ Every time it's run, `run_watchers.exe`:
    after `requirements.txt` changes (tracked via a content-hash marker in
    `.venv/.requirements.sha256`), so a scheduled run doesn't waste time
    reinstalling already-satisfied dependencies twice a day.
-3. Runs `run_production.py` with that venv's Python, and exits with its
-   return code.
-
-Everything downstream — the 3-attempt retry, Telegram delivery to the group
-on success, private failure alerts — is exactly `run_production.py`'s
-existing behavior (see `CONTEXT.md` / `deploy/DEPLOY.md`). The `.exe` only
-automates the manual "create venv / pip install / run" steps.
+3. Runs `run_pipeline.py` directly with that venv's Python, and exits with
+   its return code — the exact same thing as typing `python run_pipeline.py`
+   by hand. No retry, no timeout, no Telegram notification: the `.exe` only
+   automates the manual "create venv / pip install / run" steps. The
+   3-attempt retry / timeout / Telegram wrapper (`run_production.py`) is
+   reserved for the Linux/systemd deployment — see `deploy/DEPLOY.md`.
 
 ## Usage
 
 1. Make sure `run_watchers.exe` sits in the project root, next to
-   `run_production.py` and `requirements.txt` (it operates on whichever
+   `run_pipeline.py` and `requirements.txt` (it operates on whichever
    folder it's run from).
-2. Fill in `.env` (copy from `.env.example` if you haven't) — same 8 values
-   as the Linux deployment: OptionCharts creds, LLM provider + key, and the
-   3 Telegram values. See `deploy/DEPLOY.md` §1 for getting the Telegram IDs.
+2. Fill in `.env` (copy from `.env.example` if you haven't) — only the
+   OptionCharts credentials and the LLM provider + key are needed for this
+   launcher. The 3 Telegram values are only used by the Linux deployment
+   (`deploy/DEPLOY.md`) and can be left blank here.
 3. Double-click `run_watchers.exe`, or run it from a terminal (recommended
    for the first run, so you can see the venv-creation/install output — a
    double-clicked console window closes immediately once it's done).
@@ -50,7 +50,7 @@ Equivalent of the systemd timer in `deploy/DEPLOY.md`, for a Windows host:
    follows the machine's local clock).
 4. **Actions**: Start a program → Program: full path to `run_watchers.exe`;
    **Start in**: the project folder (required — otherwise it can't find
-   `requirements.txt` / `run_production.py` next to it).
+   `requirements.txt` / `run_pipeline.py` next to it).
 5. **Conditions**: consider unchecking "Start the task only if the computer
    is on AC power" if this runs on a laptop, and check "network connection
    available" if you want Task Scheduler to skip a run outright when offline.
@@ -121,13 +121,11 @@ Other causes the `cause :` detail can reveal, if it's not this one:
   set `HTTPS_PROXY` / `HTTP_PROXY` in `.env` — see `.env.example`;
   `requests`/`httpx` pick these up automatically, no code change needed.
 
-Also worth checking: if the network intercepts/blocks AI API domains by
-policy, it may do the same to `api.telegram.org` — meaning a persistent
-failure (all 3 attempts exhausted) might not even deliver the private failure
-alert. If nothing arrives after `run_production.py` should have given up,
-that's the same root cause, not a second bug — `pip-system-certs` fixes
-Telegram delivery too, since `telegram_notifier.py` also goes through
-`requests`.
+This launcher runs `run_pipeline.py` directly (no retry, no Telegram), so a
+failure here just shows up as a non-zero exit code in the console — nothing
+to double-check on the Telegram side for this path. (The Telegram-delivery
+variant of this same certificate issue only applies to the Linux
+`run_production.py` deployment — see `deploy/DEPLOY.md`.)
 
 This fix (surfacing the underlying `cause`) lives in `generate_report.py`,
 not in `bootstrap.py` — `run_watchers.exe` only launches the venv's Python

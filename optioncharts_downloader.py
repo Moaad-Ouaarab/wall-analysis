@@ -15,16 +15,16 @@ DOWNLOAD_DIR = paths.DOWNLOADS_DIR
 DEBUG_LOGIN_HTML = "login_response_stock.html"
 
 TRENDING_ENDPOINTS = [
-    ("/async/trending_most_active_stock_options.csv?limit=all", "most_active_stock_options.csv"),
-    ("/async/trending_most_active_stock_options_contracts.csv?limit=all", "most_active_stock_options_contracts.csv"),
+    (client.with_columns("/async/trending_most_active_stock_options.csv?limit=all", client.TICKER_LEVEL_COLUMNS), "most_active_stock_options.csv"),
+    (client.with_columns("/async/trending_most_active_stock_options_contracts.csv?limit=all", client.CONTRACT_LEVEL_COLUMNS), "most_active_stock_options_contracts.csv"),
     ("/async/highest_open_interest_stock_options.csv?limit=all", "highest_open_interest_stock_options.csv"),
-    ("/async/highest_open_interest_stock_options_contracts.csv?limit=all", "highest_open_interest_stock_options_contracts.csv"),
+    (client.with_columns("/async/highest_open_interest_stock_options_contracts.csv?limit=all", client.CONTRACT_LEVEL_COLUMNS), "highest_open_interest_stock_options_contracts.csv"),
     ("/async/highest_implied_volatility_stock_tickers.csv?limit=all", "highest_implied_volatility_stock_tickers.csv"),
-    ("/async/highest_implied_volatility_stock_contracts.csv?limit=all", "highest_implied_volatility_stock_contracts.csv"),
+    (client.with_columns("/async/highest_implied_volatility_stock_contracts.csv?limit=all", client.IV_CONTRACT_COLUMNS), "highest_implied_volatility_stock_contracts.csv"),
     ("/async/high_iv_rank_stock.csv?limit=all", "high_iv_rank_stocks.csv"),
     ("/async/low_iv_rank_stock.csv?limit=all", "low_iv_rank_stocks.csv"),
-    ("/async/unusual_options_activity_stock_contracts.csv?limit=all", "unusual_options_activity_stock_contracts.csv"),
-    ("/async/trending_options_flow_stock.csv?limit=all", "options_flow_stock.csv"),
+    (client.with_columns("/async/unusual_options_activity_stock_contracts.csv?limit=all", client.CONTRACT_LEVEL_COLUMNS), "unusual_options_activity_stock_contracts.csv"),
+    (client.with_columns("/async/trending_options_flow_stock.csv?limit=all", client.FLOW_COLUMNS), "options_flow_stock.csv"),
 ]
 
 

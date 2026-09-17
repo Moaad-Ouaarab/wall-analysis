@@ -248,6 +248,28 @@ def normalize_columns(df):
     return df
 
 
+# Le parametre columns= choisit QUELLES colonnes l'export contient, mais pas
+# l'intitule de leur en-tete : optioncharts renvoie toujours son libelle
+# d'affichage (« Call/Put », « Expiration », « Avg Price », « Option Volume »)
+# quel que soit l'identifiant demande (option_type, expiration_date,
+# average_price, options_volume). Sans cet alias, le reste du module ne
+# retrouve pas ces colonnes sous les noms qu'il attend.
+COLUMN_ALIASES = {
+    "flow": {"call/put": "option_type", "expiration": "expiration_date", "avg_price": "average_price"},
+    "oi_contracts": {"call/put": "option_type"},
+    "active_contracts": {"call/put": "option_type", "option_volume": "options_volume"},
+    "iv_contracts": {"call/put": "option_type", "expiration": "expiration_date", "option_volume": "options_volume"},
+}
+
+
+def apply_column_aliases(key, df):
+    """Renommer les en-tetes reels d'optioncharts vers les noms canoniques du module."""
+    aliases = COLUMN_ALIASES.get(key)
+    if not aliases:
+        return df
+    return df.rename(columns={k: v for k, v in aliases.items() if k in df.columns})
+
+
 def parse_numeric(series):
     """
     Coercer une colonne vers float en tolerant les conventions optioncharts :
@@ -309,7 +331,7 @@ def load_tables(input_dir):
             print(f"[warning] table absente : {spec['label']}")
             continue
         try:
-            tables[key] = read_table(path)
+            tables[key] = apply_column_aliases(key, read_table(path))
             print(f"[ok] {spec['label']:<42s} <- {path.name}")
         except Exception as exc:                      # fichier corrompu
             missing[key] = spec["label"]

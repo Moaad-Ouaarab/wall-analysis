@@ -13,6 +13,7 @@ Sequence:
   [2] Macro Analysis     (macro_sentiment_summary.py → macro_sentiment_summary.csv)
   [3] Single-Stock       (wall_analysis.py            → shortlist_actionable.csv)
   [4] Decision Report    (generate_report.py          → decision.md + decision.pdf)
+  [5] Archivage          (history_archiver.py         → history/, hors transaction)
 
 Volet ETF : l'étape 2 produit le CSV multi-blocs macro_sentiment_summary.csv,
 que l'étape 4 consomme directement (parseur multi-blocs dans generate_report.py).
@@ -41,9 +42,25 @@ from dotenv import load_dotenv
 
 import paths
 
+# Meme correctif que run_production.py : des que stdout n'est pas une vraie
+# console (pipe, fichier, journal systemd), Windows retombe sur le codepage
+# ANSI local (cp1252) pour print() — ce qui plante sur les caracteres hors
+# cp1252 (ex : '→') utilises dans les bannieres ci-dessous. reconfigure() est
+# un no-op inoffensif la ou stdout est deja UTF-8 (Linux, console UTF-8 recente).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 load_dotenv()
 
 PYTHON_EXE = sys.executable
+
+# Etape 4 desactivee temporairement (2026-09-03) : generate_report.py route ses
+# recommandations sur des colonnes (regime_gamma, ratio_pilote, wall_regime,
+# scenario, conviction, p_touch...) que le nouveau wall_analysis.py, aligne sur
+# la strategie SAS de l'utilisateur, ne produit plus. A remettre a True une
+# fois le prompt de decision reecrit pour le nouveau schema.
+ENABLE_DECISION_REPORT = False
 
 # Artefacts produits par le pipeline, utilises pour la sauvegarde / rollback.
 # Definis dans paths.py : n'y figure que ce qu'une etape ecrit reellement.
@@ -145,6 +162,7 @@ def main():
     args = parser.parse_args()
 
     pipeline_start = time.time()
+    run_ts = datetime.now().astimezone()
     cwd = os.path.dirname(os.path.abspath(__file__))
 
     print("=" * 70)
@@ -208,18 +226,21 @@ def main():
         # ----------------------------------------------------------------
         # Étape 4 — Rapport de décision LLM + PDF  [TRANSACTIONNEL]
         # ----------------------------------------------------------------
-        _banner(4, "Rapport de décision LLM (generate_report.py → decision.md + decision.pdf)")
+        if ENABLE_DECISION_REPORT:
+            _banner(4, "Rapport de décision LLM (generate_report.py → decision.md + decision.pdf)")
 
-        # Verify required inputs exist before spending API credits.
-        for required in (paths.SHORTLIST_CSV, paths.MACRO_SUMMARY_CSV):
-            if not required.exists():
-                raise RuntimeError(
-                    f"Fichier requis introuvable pour l'étape LLM : {paths.relative(required)}"
-                )
+            # Verify required inputs exist before spending API credits.
+            for required in (paths.SHORTLIST_CSV, paths.MACRO_SUMMARY_CSV):
+                if not required.exists():
+                    raise RuntimeError(
+                        f"Fichier requis introuvable pour l'étape LLM : {paths.relative(required)}"
+                    )
 
-        # Aucun chemin passe en argument : generate_report.py tire ses valeurs
-        # par defaut de paths.py, ce qui evite d'encoder les memes chemins ici.
-        _run("Rapport de décision LLM", [PYTHON_EXE, "generate_report.py"], cwd=cwd)
+            # Aucun chemin passe en argument : generate_report.py tire ses valeurs
+            # par defaut de paths.py, ce qui evite d'encoder les memes chemins ici.
+            _run("Rapport de décision LLM", [PYTHON_EXE, "generate_report.py"], cwd=cwd)
+        else:
+            print("\n[Info] Étape 4 (rapport de décision LLM) désactivée — ENABLE_DECISION_REPORT=False.")
 
     except RuntimeError as exc:
         # ----------------------------------------------------------------
@@ -230,6 +251,22 @@ def main():
         print(f"{'!' * 70}", file=sys.stderr)
         _rollback(backup_dir)
         sys.exit(1)
+
+    # ----------------------------------------------------------------
+    # Étape 5 — Archivage historique  [HORS TRANSACTION]
+    # ----------------------------------------------------------------
+    # Un echec ici ne remet pas en cause les sorties du jour, deja valides :
+    # erreur visible, pas de rollback. Avec --skip-download, les entrees sont
+    # celles du run precedent, deja archivees : pas de doublon d'instantane.
+    if args.skip_download:
+        print("\n[Info] Archivage historique ignoré (--skip-download).")
+    else:
+        _banner(5, "Archivage historique (history_archiver.py → history/)")
+        try:
+            import history_archiver
+            history_archiver.archive_run(run_ts)
+        except Exception as exc:
+            print(f"\n[ERREUR] Archivage historique échoué : {exc}", file=sys.stderr)
 
     # ----------------------------------------------------------------
     # Succès : nettoyer la sauvegarde temporaire
@@ -247,8 +284,11 @@ def main():
     print("    • macro_sentiment_summary.csv  (Sentiment SPY/QQQ par horizon, multi-blocs)")
     print("    • shortlist_actionable.csv     (Murs d'options single-stock)")
     print("    • wall_analysis_output.xlsx    (Rapport Excel détaillé)")
-    print("    • decision.md                  (Rapport de décision LLM - Markdown)")
-    print("    • decision.pdf                 (Rapport de décision LLM - PDF A4 paysage)")
+    if ENABLE_DECISION_REPORT:
+        print("    • decision.md                  (Rapport de décision LLM - Markdown)")
+        print("    • decision.pdf                 (Rapport de décision LLM - PDF A4 paysage)")
+    else:
+        print("    (decision.md / decision.pdf non générés — étape 4 désactivée)")
     print("=" * 70 + "\n")
 
 

@@ -33,6 +33,8 @@ build/
 # rendrait la negation plus bas sans effet.
 /outputs/*
 /archive/outputs/*
+# Historique des instantanes (history_archiver.py) : volumineux, hors git.
+/history/
 
 # Filet de securite : un artefact ecrit par erreur a la racine reste ignore.
 *.csv
