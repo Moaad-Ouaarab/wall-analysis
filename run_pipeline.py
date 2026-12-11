@@ -12,8 +12,9 @@ Sequence:
   [1] Download CSVs      (optioncharts_downloader.py + optioncharts_etf_downloader.py)
   [2] Macro Analysis     (macro_sentiment_summary.py → macro_sentiment_summary.csv)
   [3] Single-Stock       (wall_analysis.py            → shortlist_actionable.csv)
-  [4] Decision Report    (generate_report.py          → decision.md + decision.pdf)
-  [5] Archivage          (history_archiver.py         → history/, hors transaction)
+  [4] Prime ETF/actions  (premium_synthesis.py        → etf_/stock_premium_synthesis.xlsx/.csv)
+  [5] Decision Report    (generate_report.py          → decision.md + decision.pdf)
+  [6] Archivage          (history_archiver.py         → history/, hors transaction)
 
 Volet ETF : l'étape 2 produit le CSV multi-blocs macro_sentiment_summary.csv,
 que l'étape 4 consomme directement (parseur multi-blocs dans generate_report.py).
@@ -55,7 +56,7 @@ load_dotenv()
 
 PYTHON_EXE = sys.executable
 
-# Etape 4 desactivee temporairement (2026-09-03) : generate_report.py route ses
+# Etape 5 (rapport LLM) desactivee temporairement (2026-09-03) : generate_report.py route ses
 # recommandations sur des colonnes (regime_gamma, ratio_pilote, wall_regime,
 # scenario, conviction, p_touch...) que le nouveau wall_analysis.py, aligne sur
 # la strategie SAS de l'utilisateur, ne produit plus. A remettre a True une
@@ -224,10 +225,19 @@ def main():
         _run("Analyse Single-Stock", [PYTHON_EXE, "wall_analysis.py"], cwd=cwd)
 
         # ----------------------------------------------------------------
-        # Étape 4 — Rapport de décision LLM + PDF  [TRANSACTIONNEL]
+        # Étape 4 — Synthèse de la prime ETF et actions  [TRANSACTIONNEL]
+        # ----------------------------------------------------------------
+        # Collecte en direct sur OptionCharts (spot, IV/HV, OI par strike,
+        # gamma flip) : un titre en echec est ecarte, seul un echec global
+        # (login, univers vide, aucun titre collecte) fait echouer l'etape.
+        _banner(4, "Synthèse de la prime ETF et actions (premium_synthesis.py)")
+        _run("Synthèse prime ETF/actions", [PYTHON_EXE, "premium_synthesis.py"], cwd=cwd)
+
+        # ----------------------------------------------------------------
+        # Étape 5 — Rapport de décision LLM + PDF  [TRANSACTIONNEL]
         # ----------------------------------------------------------------
         if ENABLE_DECISION_REPORT:
-            _banner(4, "Rapport de décision LLM (generate_report.py → decision.md + decision.pdf)")
+            _banner(5, "Rapport de décision LLM (generate_report.py → decision.md + decision.pdf)")
 
             # Verify required inputs exist before spending API credits.
             for required in (paths.SHORTLIST_CSV, paths.MACRO_SUMMARY_CSV):
@@ -240,7 +250,7 @@ def main():
             # par defaut de paths.py, ce qui evite d'encoder les memes chemins ici.
             _run("Rapport de décision LLM", [PYTHON_EXE, "generate_report.py"], cwd=cwd)
         else:
-            print("\n[Info] Étape 4 (rapport de décision LLM) désactivée — ENABLE_DECISION_REPORT=False.")
+            print("\n[Info] Étape 5 (rapport de décision LLM) désactivée — ENABLE_DECISION_REPORT=False.")
 
     except RuntimeError as exc:
         # ----------------------------------------------------------------
@@ -253,7 +263,7 @@ def main():
         sys.exit(1)
 
     # ----------------------------------------------------------------
-    # Étape 5 — Archivage historique  [HORS TRANSACTION]
+    # Étape 6 — Archivage historique  [HORS TRANSACTION]
     # ----------------------------------------------------------------
     # Un echec ici ne remet pas en cause les sorties du jour, deja valides :
     # erreur visible, pas de rollback. Avec --skip-download, les entrees sont
@@ -261,7 +271,7 @@ def main():
     if args.skip_download:
         print("\n[Info] Archivage historique ignoré (--skip-download).")
     else:
-        _banner(5, "Archivage historique (history_archiver.py → history/)")
+        _banner(6, "Archivage historique (history_archiver.py → history/)")
         try:
             import history_archiver
             history_archiver.archive_run(run_ts)
@@ -284,11 +294,13 @@ def main():
     print("    • macro_sentiment_summary.csv  (Sentiment SPY/QQQ par horizon, multi-blocs)")
     print("    • shortlist_actionable.csv     (Murs d'options single-stock)")
     print("    • wall_analysis_output.xlsx    (Rapport Excel détaillé)")
+    print("    • etf_premium_synthesis.xlsx   (Prime ETF : vendre / acheter / ne rien faire)")
+    print("    • stock_premium_synthesis.xlsx (Prime actions : vendre / acheter / ne rien faire)")
     if ENABLE_DECISION_REPORT:
         print("    • decision.md                  (Rapport de décision LLM - Markdown)")
         print("    • decision.pdf                 (Rapport de décision LLM - PDF A4 paysage)")
     else:
-        print("    (decision.md / decision.pdf non générés — étape 4 désactivée)")
+        print("    (decision.md / decision.pdf non générés — étape 5 désactivée)")
     print("=" * 70 + "\n")
 
 

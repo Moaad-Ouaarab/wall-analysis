@@ -14,12 +14,16 @@ from _common import WIDTH          # ajoute aussi la racine du depot a sys.path
 
 import test_generate_report
 import test_macro_sentiment_summary
+import test_premium_synthesis
 import test_telegram_notifier
+import test_zonebourse_levels
 
 SUITES = [
     ("macro_sentiment_summary", test_macro_sentiment_summary.run_tests),
     ("generate_report", test_generate_report.run_tests),
     ("telegram_notifier", test_telegram_notifier.run_tests),
+    ("premium_synthesis", test_premium_synthesis.run_tests),
+    ("zonebourse_levels", test_zonebourse_levels.run_tests),
 ]
 
 

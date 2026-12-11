@@ -12,6 +12,9 @@ optioncharts_downloader.py     stock endpoint table      → optioncharts_downlo
 optioncharts_etf_downloader.py ETF endpoint table        → optioncharts_etf_downloads/
 macro_sentiment_summary.py     ETF sentiment             → outputs/macro_sentiment_*
 wall_analysis.py               single-stock walls        → outputs/wall_analysis_output.xlsx
+premium_synthesis.py           ETF + stock premium sell/buy/hold → outputs/{etf,stock}_premium_synthesis.{xlsx,csv}
+zonebourse_levels.py           (manual) Zonebourse S/R + trends → Technique sheet, outputs/technical_levels.csv
+history_archiver.py            snapshot archive          → history/ (raw zips + monthly tables)
 generate_report.py             LLM decision report       → outputs/decision.{md,pdf}
 market_cap_downloader.py       (optional) refreshes market_cap.csv
 run_production.py              production entry point — retry + Telegram notification wrapper
@@ -118,6 +121,97 @@ python generate_report.py --test
 
 The `--test` flags delegate to `tests/`, so all three entry points run the same
 code. Suites work from any working directory.
+
+## Premium synthesis (ETF and stocks)
+
+`premium_synthesis.py` runs as pipeline step 4, right after the stock wall
+engine, and is independent of it. It runs the same engine on two markets
+(`MARKETS`). Each liquid name is classified as **PRIME À VENDRE**, **PRIME À
+ACHETER** or **NE RIEN FAIRE**, together with the wall to place the strike
+behind.
+
+| Market | Universe |
+|---|---|
+| `etf` | `most_active_etf_options.csv`: price 10–100 $, OI ≥ 100k, day option volume ≥ 10k. Leveraged, inverse and volatility ETFs are excluded through a hand-maintained `ETF_CATEGORIES`, because names are unreliable (VXX exports as "Barclays Bank PLC"). |
+| `stock` | `most_active_stock_options.csv`: OI ≥ 1M, **30-day average** option volume ≥ 100k (day volume / "Avg Daily Volume %"), no price filter. **Earnings are not filtered** because OptionCharts gives no earnings date; the workbook warns about it. |
+
+For every name the engine then:
+
+1. **Collects live data** from OptionCharts (logged in): spot, IV 30d, HV 30d,
+   IV Rank and Percentile, OI by strike for every expiry ≤ 92 days, and the
+   gamma flip over the 1M and 3M expiry sets.
+2. **Classifies**:
+   - sell when IV/HV ≥ 1.2, IV Percentile ≥ 50 % and spot is above the 1M flip;
+   - buy when IV/HV ≤ 0.9, IV Percentile ≤ 30 % and spot is below the 1M flip;
+   - hold otherwise, with the reason given.
+3. **Prepares execution**: cumulative walls per strike, weighted by 1/√DTE.
+   The put wall is taken below spot and the call wall above. Each 1M wall
+   carries its dominant expiry, its distance in expected moves *at that
+   expiry*, and P(touch) = 2·N(−distance).
+
+Outputs, per market (`etf_` or `stock_` prefix, under `outputs/`):
+
+| File | Role |
+|---|---|
+| `<market>_premium_synthesis.xlsx` | Formula-driven workbook (`Synthese`, `Donnees`, `Parametres`, `Exclus`, `Lecture`); thresholds editable in `Parametres` |
+| `<market>_premium_synthesis.csv` | Same results computed in Python with the market's thresholds, archived for backtests |
+| `<market>_premium_oi_by_strike.csv` | Raw OI by strike and expiry (≤ 3M), archived so walls can be recomputed under other rules |
+
+The workbook formulas and the Python functions implement the same rules. A rule
+changed in one place must be changed in the other.
+
+The step is transactional like the others. A single name that fails to
+download is moved to `Exclus`; only a global failure (login, empty universe,
+nothing collected) fails the step. To run a single market:
+`python premium_synthesis.py --market stock`.
+
+`history_archiver.py` adds every file to each run's zip under
+`<market>_premium/`, and consolidates the CSVs under `history/tables/output/`.
+Reload them with `load_history("stock_premium_synthesis")` or
+`load_history("etf_premium_oi_by_strike")`.
+
+## Zonebourse technical levels (one click per name, automatic extraction)
+
+`zonebourse_levels.py` adds the Zonebourse "Tendances analyse technique" table
+(trend, support and resistance for the short, medium and long term) to the
+names classified PRIME À VENDRE / PRIME À ACHETER.
+
+Zonebourse refuses programmatic access (anti-bot protection, HTTP 403). No
+program loads its pages on its own: every page is displayed by the user, in
+their own browser.
+
+**One-time setup: create the bookmark.** Run
+`python zonebourse_levels.py --bookmarklet`, copy the printed `javascript:...`
+line, and paste it as the URL of a new bookmark named "Export Zonebourse". The
+readable source is `tools/zonebourse_export.js`.
+
+**Daily, after the morning run:**
+
+1. `python zonebourse_levels.py --open` opens one browser tab for each selected
+   name that has no table for today yet. The tab goes to the name's Graphiques
+   page when its URL is known in `zonebourse_urls.csv`, and to the Zonebourse
+   search otherwise.
+2. On each Graphiques page, **click the "Export Zonebourse" bookmark**. It
+   downloads `zonebourse_<TICKER>_<YYYYMMDD>.json` to the Downloads folder, with
+   no save dialog. On a page without the table it shows a warning instead.
+3. `python zonebourse_levels.py`:
+   - moves today's exports from Downloads (or `ZONEBOURSE_DOWNLOADS_DIR`) to
+     `zonebourse_pages/`;
+   - learns new Graphiques URLs into `zonebourse_urls.csv`;
+   - fills the **Technique** sheet of both workbooks;
+   - writes `outputs/technical_levels.csv` and archives it under the day's
+     snapshot (`load_history("technical_levels")`).
+
+Pages saved by hand (Ctrl+S as `zonebourse_pages/<TICKER>.html`) still work.
+A saved search-results page teaches the program the name's Graphiques URL.
+
+The Technique sheet compares each 1M wall to the nearest support or
+resistance. It flags **Confluence** when the two are within the threshold
+(cell `B3`, default 2 %), and warns when the short-term trend runs against the
+side being sold.
+
+Only files from the same day are used. When a name has several files, the most
+recent one wins, but a file without a table never erases a table already read.
 
 ## Macro sentiment summary (ETF)
 

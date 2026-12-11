@@ -73,7 +73,7 @@ afterward. `build/` and `*.spec` are gitignored.
 ## Troubleshooting: "Connection error" calling the LLM API, but OptionCharts logins work fine
 
 If steps 1-3 succeed (OptionCharts login + downloads, macro summary, wall
-analysis) but step 4 fails with something like:
+analysis) but the LLM report step fails with something like:
 
 ```
 [Avertissement] Erreur Anthropic (Connection error. — cause : ...). Retry dans 2s...

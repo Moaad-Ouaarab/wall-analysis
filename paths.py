@@ -32,6 +32,12 @@ ETF_DOWNLOADS_DIR = ROOT / "optioncharts_etf_downloads"
 # Entree semi-statique, rafraichie a la main, versionnee : reste a la racine.
 MARKET_CAP_CSV = ROOT / "market_cap.csv"
 
+# Zonebourse (zonebourse_levels.py) : pages "graphiques" enregistrees a la main
+# depuis le navigateur (le site refuse les acces programmatiques), et table
+# ticker -> URL Zonebourse maintenue a la main (versionnee, comme market_cap.csv).
+ZONEBOURSE_PAGES_DIR = ROOT / "zonebourse_pages"
+ZONEBOURSE_URLS_CSV = ROOT / "zonebourse_urls.csv"
+
 # ---------------------------------------------------------------------------
 # Artefacts produits par le pipeline
 # ---------------------------------------------------------------------------
@@ -45,6 +51,18 @@ MACRO_PREFIX = OUTPUTS_DIR / "macro_sentiment"
 MACRO_SUMMARY_CSV = OUTPUTS_DIR / "macro_sentiment_summary.csv"
 MACRO_DETAIL_XLSX = OUTPUTS_DIR / "macro_sentiment_detail.xlsx"
 MACRO_HISTORY_CSV = OUTPUTS_DIR / "macro_sentiment_history.csv"
+
+# Synthese de la prime (premium_synthesis.py) — un jeu de sorties par marche
+ETF_PREMIUM_XLSX = OUTPUTS_DIR / "etf_premium_synthesis.xlsx"
+ETF_PREMIUM_CSV = OUTPUTS_DIR / "etf_premium_synthesis.csv"
+ETF_PREMIUM_OI_CSV = OUTPUTS_DIR / "etf_premium_oi_by_strike.csv"
+STOCK_PREMIUM_XLSX = OUTPUTS_DIR / "stock_premium_synthesis.xlsx"
+STOCK_PREMIUM_CSV = OUTPUTS_DIR / "stock_premium_synthesis.csv"
+STOCK_PREMIUM_OI_CSV = OUTPUTS_DIR / "stock_premium_oi_by_strike.csv"
+
+# Niveaux techniques Zonebourse (zonebourse_levels.py, lance a la main apres le
+# pipeline : hors PIPELINE_ARTEFACTS, aucune etape planifiee ne l'ecrit).
+TECHNICAL_LEVELS_CSV = OUTPUTS_DIR / "technical_levels.csv"
 
 # Rapport de decision (generate_report.py) — construit par prefixe
 DECISION_BASE = OUTPUTS_DIR / "decision"
@@ -61,6 +79,12 @@ PIPELINE_ARTEFACTS = [
     SHORTLIST_CSV,
     WALL_XLSX,
     WALL_HISTORY_CSV,
+    ETF_PREMIUM_XLSX,
+    ETF_PREMIUM_CSV,
+    ETF_PREMIUM_OI_CSV,
+    STOCK_PREMIUM_XLSX,
+    STOCK_PREMIUM_CSV,
+    STOCK_PREMIUM_OI_CSV,
     DECISION_MD,
     DECISION_PDF,
 ]

@@ -9,6 +9,8 @@ __pycache__/
 # --- Entrees telechargees (regenerees a chaque run) ------------------------
 optioncharts_downloads/
 optioncharts_etf_downloads/
+# Pages Zonebourse enregistrees a la main pour zonebourse_levels.py
+zonebourse_pages/
 
 # --- Materiel de reference volumineux --------------------------------------
 proc*.sql
@@ -48,5 +50,7 @@ build/
 !/outputs/wall_history.csv
 # Entree versionnee, consommee par wall_analysis.py.
 market_cap.csv
+# Entree versionnee, maintenue a la main : ticker -> URL Zonebourse.
+!/zonebourse_urls.csv
 # Document de reference pour la mise en page du PDF de decision.
 analyse_murs_options.pdf
