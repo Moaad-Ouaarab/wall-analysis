@@ -1,0 +1,141 @@
+//@version=6
+indicator("Murs {UNDER} (OptionCharts) - {STAMP} {ASOF}", shorttitle = "{SHORT}", overlay = true, max_labels_count = 200, max_boxes_count = 5, max_polylines_count = 20)
+
+// ---- Source : tableau GEX {UNDER} d'OptionCharts (call wall / put wall / gamma flip par echeance), en strikes {UNDER}
+// Echelle : graphique {UNDER} tel quel ; autre graphique = strike x ratio (indice) ; CFD / futures = indice + decalage
+ratioU   = input.float({RATIO}, "Ratio graphique / {UNDER}")
+offCFD   = input.float({OFF}, "Decalage CFD / futures (points)")
+showFlip = input.bool(true, "Bande gamma flip (prochaine echeance mensuelle)")
+showFar  = input.bool(true, "Echeances lointaines ({FARLBL})")
+showCone = input.bool(true, "Cone de volatilite (±1σ)")
+ivPct    = input.float({IV}, "IV 30 j {UNDER} (%)", step = 0.1)
+coneDays = input.int(45, "Horizon du cone (jours calendaires)", minval = 5, maxval = 200)
+showMP   = input.bool(true, "Projection max pain (hebdomadaires)")
+showVol  = input.bool(true, "Murs calcules sur le volume (lignes claires, 3 prochaines echeances)")
+
+tk    = syminfo.ticker
+isU   = tk == "{UNDER}"
+isCFD = {CFDEXPR}
+lv(float q) => isU ? q : isCFD ? q * ratioU + offCFD : q * ratioU
+fmt(float q) => str.tostring(lv(q), isU ? "#.##" : "#")
+
+ny(int y, int m, int d) => timestamp("America/New_York", y, m, d, 16, 0)
+
+cCall  = #089981
+cPut   = #f23645
+cCallF = color.new(cCall, 55)
+cPutF  = color.new(cPut, 55)
+cMP    = #7e57c2
+cCallV = color.new(cCall, 50)
+cPutV  = color.new(cPut, 50)
+
+// Proches : hebdomadaires du vendredi avant la 1re mensuelle + 4 mensuelles
+tN  = array.from({TN})
+cN  = array.from({CN})
+pN  = array.from({PN})
+eN  = array.from({EN})
+gcN = array.from({GCN})
+gpN = array.from({GPN})
+// Lointaines (gamma faible, positions de long terme)
+tF  = array.from({TF})
+cF  = array.from({CF})
+pF  = array.from({PF})
+eF  = array.from({EF})
+gcF = array.from({GCF})
+gpF = array.from({GPF})
+// Gamma flip par echeance mensuelle
+tM  = array.from({TM})
+fM  = array.from({FM})
+// Max pain par echeance hebdomadaire
+tW  = array.from({TW})
+mpW = array.from({MP})
+eW  = array.from({EW})
+// Murs calcules sur le VOLUME de la seance
+tV  = array.from({TV})
+cV  = array.from({CV})
+pV  = array.from({PV})
+eV  = array.from({EV})
+gcV = array.from({GCV})
+gpV = array.from({GPV})
+
+// Cale une date sur l'ouverture de la bougie qui la contient (sinon TradingView la place sur la bougie suivante)
+snap(int t) =>
+    timeframe.ismonthly ? timestamp(syminfo.timezone, year(t, syminfo.timezone), month(t, syminfo.timezone), 1, 0, 0) : t - ((t - time) % (timeframe.in_seconds() * 1000))
+
+// GEX en dollars -> "1.46 Md$" / "320 M$"
+fmtG(float g) => math.abs(g) >= 1e9 ? str.tostring(g / 1e9, "#.##") + " Md$" : str.tostring(g / 1e6, "#") + " M$"
+
+// Petit cercle ; valeur et GEX du mur dans l'info-bulle, au survol du point
+dot(int t, float q, color col, string txt, float gex = na) =>
+    tip = txt + " : " + fmt(q) + (isU ? "" : " ({UNDER} " + str.tostring(q, "#.##") + ")") + (na(gex) ? "" : " | GEX au strike : " + fmtG(gex))
+    label.new(snap(t), lv(q), "●", xloc = xloc.bar_time, style = label.style_text_outline, color = color.new(col, 100), textcolor = col, size = size.tiny, tooltip = tip)
+
+path(array<int> ts, array<float> qs, color col, int w, string st) =>
+    pts = array.new<chart.point>()
+    for i = 0 to ts.size() - 1
+        pts.push(chart.point.from_time(snap(ts.get(i)), lv(qs.get(i))))
+    polyline.new(pts, xloc = xloc.bar_time, line_color = col, line_width = w, line_style = st)
+
+if barstate.islast
+    // Cone de volatilite : ±1σ = prix x IV x racine(jours / 365), depuis la derniere bougie, sous tout le reste
+    if showCone
+        base   = close
+        dayMs  = 86400000
+        stepMs = math.max(dayMs, timeframe.in_seconds() * 1000)
+        up = array.new<chart.point>()
+        dn = array.new<chart.point>()
+        t = time
+        while t <= time + coneDays * dayMs
+            wd = dayofweek(t, "America/New_York")
+            if stepMs > dayMs or (wd != dayofweek.saturday and wd != dayofweek.sunday)
+                em = base * ivPct / 100 * math.sqrt((t - time) / (dayMs * 365.0))
+                up.push(chart.point.from_time(t, base + em))
+                dn.push(chart.point.from_time(t, base - em))
+            t += stepMs
+        zone = array.copy(up)
+        for j = dn.size() - 1 to 0
+            zone.push(dn.get(j))
+        polyline.new(zone, curved = true, closed = true, xloc = xloc.bar_time, line_color = color.new(#5b6b7f, 100), fill_color = color.new(#5b6b7f, 92))
+        polyline.new(up, curved = true, xloc = xloc.bar_time, line_color = color.new(#5b6b7f, 45), line_style = line.style_dotted)
+        polyline.new(dn, curved = true, xloc = xloc.bar_time, line_color = color.new(#5b6b7f, 45), line_style = line.style_dotted)
+
+    // Gamma flip de la prochaine echeance mensuelle (choisie automatiquement), bande fine
+    if showFlip and tM.size() > 0
+        int k = -1
+        for i = 0 to tM.size() - 1
+            if tM.get(i) > timenow
+                k := i
+                break
+        if k >= 0
+            f = fM.get(k)
+            h = f * 0.00075
+            box.new(time, lv(f + h), snap(tM.get(k)), lv(f - h), xloc = xloc.bar_time, bgcolor = color.new(color.orange, 80), border_color = color.new(color.orange, 50))
+
+    // Projection du max pain par echeance hebdomadaire (violet, pointille)
+    if showMP and tW.size() > 0
+        path(tW, mpW, color.new(cMP, 20), 1, line.style_dashed)
+        for i = 0 to tW.size() - 1
+            dot(tW.get(i), mpW.get(i), cMP, "Max pain " + eW.get(i))
+
+    // Lointaines d'abord (en dessous), en pointille et attenue
+    if showFar and tF.size() > 1
+        path(tF, cF, cCallF, 1, line.style_dashed)
+        path(tF, pF, cPutF, 1, line.style_dashed)
+        for i = 1 to tF.size() - 1
+            dot(tF.get(i), cF.get(i), cCallF, "Call wall " + eF.get(i), gcF.get(i))
+            dot(tF.get(i), pF.get(i), cPutF, "Put wall " + eF.get(i), gpF.get(i))
+
+    // Proches, en trait plein
+    path(tN, cN, cCall, 2, line.style_solid)
+    path(tN, pN, cPut, 2, line.style_solid)
+    for i = 0 to tN.size() - 1
+        dot(tN.get(i), cN.get(i), cCall, "Call wall " + eN.get(i), gcN.get(i))
+        dot(tN.get(i), pN.get(i), cPut, "Put wall " + eN.get(i), gpN.get(i))
+
+    // Murs volume : lignes de la meme couleur que l'OI mais plus claires
+    if showVol and tV.size() > 0
+        path(tV, cV, cCallV, 2, line.style_solid)
+        path(tV, pV, cPutV, 2, line.style_solid)
+        for i = 0 to tV.size() - 1
+            dot(tV.get(i), cV.get(i), cCallV, "Call wall VOLUME " + eV.get(i), gcV.get(i))
+            dot(tV.get(i), pV.get(i), cPutV, "Put wall VOLUME " + eV.get(i), gpV.get(i))
